@@ -1,7 +1,7 @@
 # Linewise — Product & Architecture Brief
 
 **Tagline:** Chat-to-Webhook & ERP Document Router — turn WhatsApp snaps, forwarded emails, and PDFs into math-verified line items in seconds.
-**Repositories:** `ticker-scanner` (Core API & Worker Engine), `tickerscanner-page` (Web App, Playground & Docs)
+**Repositories:** [linewise-api](https://github.com/luissimosa199/linewise-api) (API and worker), [linewise-page](https://github.com/luissimosa199/linewise-page) (web app), [local-inference](https://github.com/luissimosa199/local-inference) (optional local model gateway)
 **Target stack:** NestJS · TypeScript · Next.js · PostgreSQL / MongoDB · Redis / BullMQ · OpenCV / Sharp
 
 > **Status legend.** This document describes the *target* product. See [Current state](#0-current-state-vs-target) for what exists today.
@@ -10,20 +10,31 @@
 
 ## 0. Current state vs target
 
+Today a shopper can sign in, photograph a receipt, inspect the extracted lines and save the purchase to their own history. The next product should let a bookkeeper receive that same document from a team member, resolve any uncertain amounts and send a verified record to the accounting system without retyping it.
+
 | Area | Today | Target (Linewise) |
 |---|---|---|
-| Product | "Ticket Scanner": scans Cencosud (Jumbo, Disco, Easy) digital invoices via QR/barcode | Linewise: any receipt/invoice, from any chat/email/API source |
-| Input | Client fetches invoice HTML (`fetch-html`, `html-to-markdown`) and posts it | WhatsApp, email, REST, batch ZIP; photos, multi-photo albums, PDFs |
-| Extraction | OpenAI parse of supermarket HTML into a fixed `Ticket` shape | Strict per-tenant JSON/Zod schemas, vision + PDF hybrid, math reconciliation |
-| Output | Stored in DB, shown in the web UI, stats and item search | Webhooks, Sheets, Drive/S3, NetSuite/QBO, scheduled XLSX/CSV |
-| Stack | NestJS 10, TypeORM, JWT/Passport, OpenAI | + BullMQ/Redis queue, Sharp/OpenCV, OAuth vault, billing |
-| Web | Next.js app with camera QR scanner, reports | + zero-signup Playground, docs, integrations, billing |
+| Intake | One JPEG, PNG or WebP per authenticated web upload. The old Cencosud HTML import is disabled. | WhatsApp, forwarded email, REST, multi-photo receipts, PDFs and ZIP batches |
+| Extraction | A PostgreSQL queue feeds a worker that reads the photo from object storage. The default two passes transcribe the image and structure the text. | Shared image preparation, hybrid PDF routing, tenant-defined schemas and field provenance |
+| Review | The Spanish UI previews products and discounts. A completed job can still have missing prices or a missing total. | Spanish and English review with editable fields, visible discrepancies and explicit confirmation |
+| Delivery | The user saves a ticket and sees personal history and statistics. | Deliver confirmed documents to signed webhooks, spreadsheets, archives and draft ERP entries with retry and replay |
+| Stack | Next.js 16, NestJS 12, JWT, TypeORM, PostgreSQL and an OpenAI-compatible inference provider | Add source and destination adapters, queuing with BullMQ/Redis, an OAuth vault and metering |
 
-Existing modules to evolve rather than discard: `auth`, `users`, `tickets` (→ documents), `items` (→ line items), `stats`, `open-ai` (→ extractor), `fetch-html` / `html-to-markdown` (→ one legacy `SourceAdapter`).
+### What to validate before expanding intake
+
+The worker handles camera orientation and resizing. It can also crop and rotate sideways receipts when the paper stands out against a dark background and the description column contains more ink than the price column. The benchmark uses a separate pipeline with perspective correction and text orientation detection. Both call the same extractor with different image inputs. A benchmark score therefore cannot establish live upload accuracy.
+
+In the December 7, 2026 local report, Qwen3-VL 4B returned structured results for 17 photos. Line amounts and adjustments matched the extracted total for 12. Five lacked enough amounts to check. Several images show the same purchase. Arithmetic agreement alone cannot establish that the model read the printed prices correctly.
+
+The next milestone is to run the same preparation on real uploads and evaluation fixtures. Compare against hand-checked quantities, unit prices, line totals, discounts and the amount paid. Measure latency and cost per correct document when comparing local and hosted models. A missing total or unexplained difference should send the document to review before delivery.
+
+For example, a receipt showing an ARS 89.110,57 subtotal and discounts of ARS 8.250,00 and ARS 1.260,00 must reconcile to ARS 79.600,57. Reading the discounts as 8,25 and 1,26 should flag the result even when the model returns valid JSON.
 
 ---
 
 ## 1. Executive Summary & Market Wedge
+
+The audience, pricing and turnaround times below are product hypotheses to test.
 
 Small business owners, field operators, freelancers, and bookkeepers hate logging into heavy accounting software to upload receipts and supplier invoices — they already live in **WhatsApp** and **Email** on their phones. Existing tools split into two flawed extremes:
 
@@ -91,7 +102,7 @@ A decoupled **3-interface plugin architecture** backed by a durable fan-out job 
 ### D. Auth, Billing, Growth & Quality Assurance
 - **Multi-provider OAuth 2.0 & credential vault:** Google (`openid`, `email`, `profile`, `drive.file`), Meta, and GitHub login with refresh-token rotation and encrypted storage for third-party integration tokens.
 - **API keys, credit metering & billing:** self-serve API keys, monthly document quotas (free 25-doc trial + credit packs), Stripe/LemonSqueezy subscription webhooks.
-- **Zero-signup "Receipt-to-JSON" playground:** dropzone on `tickerscanner-page` to test a receipt immediately and inspect the JSON output, math check, and sample webhook payload.
+- **Zero-signup "Receipt-to-JSON" playground:** dropzone on `linewise-page` to test a receipt immediately and inspect the JSON output, math check, and sample webhook payload.
 - **Automated extraction eval suite (`npm run eval`):** CI smoke tier (<60s) and full regression harness backed by **CORD v2**, **SROIE**, **WildReceipt**, **FATURA**, **Invoice Extraction Benchmark**, and **Extract Bench**, plus local multi-photo receipt fixtures (see `samples/`).
 
 ---
