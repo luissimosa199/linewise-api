@@ -1,4 +1,4 @@
-import { PutObjectCommand } from '@aws-sdk/client-s3';
+import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import {
   BadRequestException,
   ConflictException,
@@ -11,7 +11,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { SupermarketUtils } from 'src/utilities/supermarket.util';
 import { DataSource } from 'typeorm';
 import type { Receipt } from './receipt-normalization';
-import { createReceiptStorage } from './receipt-storage';
+import { createReceiptStorage, previewKey } from './receipt-storage';
 
 export type ReceiptStatus = {
   id: string;
@@ -135,6 +135,37 @@ export class ReceiptUploadsService {
       parse_error: job.parse_error ?? null,
       ticket_id: job.ticket_id ?? null,
     };
+  }
+
+  async preview(id: string, userEmail: string): Promise<Buffer | null> {
+    const [job] = await this.database.query<
+      { bucket: string; object_key: string }[]
+    >(
+      `SELECT bucket, object_key FROM receipt_uploads
+       WHERE id = $1 AND user_email = $2 AND status = 'saved'`,
+      [id, userEmail],
+    );
+    if (!job) return null;
+    const client = createReceiptStorage();
+    try {
+      const { Body } = await client.send(
+        new GetObjectCommand({
+          Bucket: job.bucket,
+          Key: previewKey(job.object_key),
+        }),
+        { abortSignal: AbortSignal.timeout(15000) },
+      );
+      return Body ? Buffer.from(await Body.transformToByteArray()) : null;
+    } catch (error) {
+      if (
+        error?.name === 'NoSuchKey' ||
+        error?.$metadata?.httpStatusCode === 404
+      )
+        return null;
+      throw new ServiceUnavailableException('Receipt preview unavailable.');
+    } finally {
+      client.destroy();
+    }
   }
 
   async saveToTickets(

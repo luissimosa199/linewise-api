@@ -11,7 +11,8 @@ import {
   type InferenceRuntimeConfig,
 } from './inference-provider';
 import { extractReceipt } from './receipt-extractor';
-import { createReceiptStorage } from './receipt-storage';
+import { createReceiptStorage, storePreview } from './receipt-storage';
+import { prepareReceiptJpeg } from './document-image';
 
 const maxAttempts = 8;
 const maxUpload = 8 * 1024 * 1024;
@@ -100,12 +101,18 @@ async function processOne(
     | { error: string; terminal: boolean; retryAfterSec?: number };
   try {
     const body = await downloadReceipt(job, storage);
+    const jpeg = await prepareReceiptJpeg(job.content_type, body);
     const extracted = await extractReceipt(inference.provider, {
-      mediaType: job.content_type,
-      body,
+      mediaType: 'image/jpeg',
+      body: jpeg,
+      skipPrepare: true,
       ocrModel: inference.ocrModel,
       structuringModel: inference.structuringModel,
       mode: inference.mode,
+    });
+    // A preview outage must not discard a successful extraction or rerun OCR.
+    await storePreview(storage, job, jpeg).catch(() => {
+      console.warn('Could not store the processed receipt preview.');
     });
     outcome = { result: extracted.receipt };
   } catch (error) {

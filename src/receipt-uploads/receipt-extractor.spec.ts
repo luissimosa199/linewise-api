@@ -229,6 +229,37 @@ describe('receipt normalization', () => {
 });
 
 describe('document image preparation', () => {
+  it('rectifies a tilted trapezoid and keeps the entire paper in the processed JPEG', async () => {
+    const input = await sharp(
+      Buffer.from(`<svg width="800" height="1200">
+      <rect width="800" height="1200" fill="black"/>
+      <polygon points="200,100 520,130 660,1000 120,1030" fill="white"/>
+      <rect x="270" y="260" width="190" height="35" fill="black"/>
+    </svg>`),
+    )
+      .png()
+      .toBuffer();
+    const jpeg = Buffer.from(await prepareImage('image/png', input), 'base64');
+    const { data, info } = await sharp(jpeg)
+      .greyscale()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    expect(info.width).toBeGreaterThan(510);
+    expect(info.width).toBeLessThan(560);
+    expect(info.height).toBeGreaterThan(900);
+    expect(info.height).toBeLessThan(960);
+    for (const y of [0.05, 0.95]) {
+      for (const x of [0.05, 0.95]) {
+        expect(
+          data[
+            Math.floor(y * info.height) * info.width +
+              Math.floor(x * info.width)
+          ],
+        ).toBeGreaterThan(220);
+      }
+    }
+  });
+
   it('ignores background highlights outside the paper on a phone JPEG', async () => {
     const input = await sharp(
       Buffer.from(`<svg width="1200" height="900">

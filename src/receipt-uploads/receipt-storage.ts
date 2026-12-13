@@ -1,4 +1,34 @@
-import { S3Client } from '@aws-sdk/client-s3';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import sharp from 'sharp';
+
+export function previewKey(originalKey: string) {
+  return originalKey + '.processed.jpg';
+}
+
+export async function storePreview(
+  storage: S3Client,
+  job: { bucket: string; object_key: string },
+  jpeg: Buffer,
+) {
+  // Keep the response below the web proxy's payload limit.
+  const body =
+    jpeg.length <= 4 * 1024 * 1024
+      ? jpeg
+      : await sharp(jpeg)
+          .resize(2000, 2000, { fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 85 })
+          .toBuffer();
+  await storage.send(
+    new PutObjectCommand({
+      Bucket: job.bucket,
+      Key: previewKey(job.object_key),
+      ContentType: 'image/jpeg',
+      CacheControl: 'private, no-store',
+      Body: body,
+    }),
+    { abortSignal: AbortSignal.timeout(30000) },
+  );
+}
 
 export function createReceiptStorage() {
   const endpoint = process.env.AWS_ENDPOINT_URL_S3;
@@ -6,7 +36,8 @@ export function createReceiptStorage() {
   const accessKeyId =
     process.env.RECEIPT_AWS_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID;
   const secretAccessKey =
-    process.env.RECEIPT_AWS_SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY;
+    process.env.RECEIPT_AWS_SECRET_ACCESS_KEY ||
+    process.env.AWS_SECRET_ACCESS_KEY;
   if (!endpoint || !region || !accessKeyId || !secretAccessKey) {
     throw new Error('Receipt object storage is not configured.');
   }

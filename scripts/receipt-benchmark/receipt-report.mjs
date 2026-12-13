@@ -14,7 +14,7 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createRequire } from 'node:module';
-import { findPaper, warp, annotateBoundary } from './receipt-geometry.mjs';
+import { findPaper, warp, annotateBoundary } from '../../src/receipt-uploads/receipt-geometry.mjs';
 import sharp from 'sharp';
 import { Decimal } from 'decimal.js';
 import openCV from '@techstark/opencv-js';
