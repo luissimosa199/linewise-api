@@ -166,6 +166,45 @@ async function renderPdf(body: Buffer, pageNumber: number): Promise<Buffer> {
   }
 }
 
+async function correctPerspective(image: sharp.Sharp) {
+  const { rectifyPhoto } = await import('./receipt-geometry.mjs');
+  const { data, info } = await image
+    .clone()
+    .toColourspace('srgb')
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const page = rectifyPhoto(data, info.width, info.height);
+  if (!page) return;
+  const { width, height } = page;
+  const rectified = sharp(page.data, { raw: { width, height, channels: 3 } });
+  // Infer reading direction from the left-aligned descriptions. After a
+  // clockwise turn the bottom edge of a landscape strip becomes its left.
+  const landscape = width > height;
+  const gray = await rectified.clone().greyscale().raw().toBuffer();
+  let first = 0,
+    last = 0;
+  for (let i = 0; i < gray.length; i++) {
+    if (gray[i] >= 150) continue;
+    const pos = landscape
+      ? Math.floor(i / width) / height
+      : (i % width) / width;
+    if (pos > 0.1 && pos < 0.3) first++;
+    if (pos > 0.7 && pos < 0.9) last++;
+  }
+  const reverse = last > first * 1.5 && last > gray.length * 0.004;
+  const turn = landscape ? (first > last * 1.5 ? 270 : 90) : reverse ? 180 : 0;
+  return rectified
+    .rotate(turn)
+    .resize(maxEdge, maxEdge, {
+      fit: 'inside',
+      withoutEnlargement: true,
+    })
+    .greyscale()
+    .normalize()
+    .jpeg({ quality: 95 })
+    .toBuffer();
+}
+
 // Only reframe long, bright paper isolated against a dark background.
 // Keep the full image if the boundary or the direction of print is unclear.
 async function sidewaysReceipt(image: sharp.Sharp) {
@@ -241,13 +280,13 @@ async function sidewaysReceipt(image: sharp.Sharp) {
     .toBuffer();
 }
 
-export async function prepareImage(
+export async function prepareReceiptJpeg(
   contentType: string,
   body: Buffer,
   page = 1,
-): Promise<string> {
+): Promise<Buffer> {
   if (contentType === 'application/pdf') {
-    return (await renderPdf(body, page)).toString('base64');
+    return renderPdf(body, page);
   }
   const expectedFormat = formats.get(contentType);
   if (!expectedFormat) {
@@ -269,12 +308,25 @@ export async function prepareImage(
       .autoOrient()
       .resize(maxEdge, maxEdge, { fit: 'inside', withoutEnlargement: true })
       .flatten({ background: '#fff' });
+    const corrected =
+      Math.max(metadata.width, metadata.height) >= 500
+        ? await correctPerspective(prepared).catch((error) => {
+            console.warn(
+              'Falling back to camera orientation:',
+              String(error).slice(0, 300),
+            );
+            return undefined;
+          })
+        : undefined;
+    if (corrected) return corrected;
     const photo =
       metadata.width > metadata.height || metadata.orientation > 4
         ? await sidewaysReceipt(prepared)
         : undefined;
-    const jpeg = photo ?? (await prepared.jpeg({ quality: 92 }).toBuffer());
-    return jpeg.toString('base64');
+    return (
+      photo ??
+      (await prepared.greyscale().normalize().jpeg({ quality: 92 }).toBuffer())
+    );
   } catch (error) {
     if (error instanceof InferenceTerminalError) throw error;
     if (error instanceof Error && error.message.includes('pixel limit')) {
@@ -285,4 +337,12 @@ export async function prepareImage(
     }
     throw new InferenceTerminalError(422, 'The image could not be decoded.');
   }
+}
+
+export async function prepareImage(
+  contentType: string,
+  body: Buffer,
+  page = 1,
+) {
+  return (await prepareReceiptJpeg(contentType, body, page)).toString('base64');
 }

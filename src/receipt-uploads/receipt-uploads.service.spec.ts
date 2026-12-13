@@ -1,6 +1,66 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import type { DataSource } from 'typeorm';
 import { ReceiptUploadsService } from './receipt-uploads.service';
+import * as storage from './receipt-storage';
+
+describe('processed receipt previews', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('checks ownership and completion before accessing private storage', async () => {
+    const client = jest.spyOn(storage, 'createReceiptStorage');
+    const query = jest.fn().mockResolvedValue([]);
+    const service = new ReceiptUploadsService({
+      query,
+    } as unknown as DataSource);
+    await expect(
+      service.preview('id', 'other@example.com'),
+    ).resolves.toBeNull();
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining("user_email = $2 AND status = 'saved'"),
+      ['id', 'other@example.com'],
+    );
+    expect(client).not.toHaveBeenCalled();
+  });
+
+  it('writes and reads the worker JPEG separately and handles older uploads', async () => {
+    const job = { bucket: 'private', object_key: 'receipts/id.png' };
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff]);
+    const send = jest
+      .fn()
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({
+        Body: { transformToByteArray: async () => jpeg },
+      })
+      .mockRejectedValueOnce({ name: 'NoSuchKey' });
+    const client = { send, destroy: jest.fn() } as unknown as ReturnType<
+      typeof storage.createReceiptStorage
+    >;
+    jest.spyOn(storage, 'createReceiptStorage').mockReturnValue(client);
+    const query = jest.fn().mockResolvedValue([job]);
+    const service = new ReceiptUploadsService({
+      query,
+    } as unknown as DataSource);
+    await storage.storePreview(client, job, jpeg);
+    expect(send.mock.calls[0][0].input).toMatchObject({
+      Bucket: 'private',
+      Key: 'receipts/id.png.processed.jpg',
+      Body: jpeg,
+      ContentType: 'image/jpeg',
+    });
+    await expect(service.preview('id', 'owner@example.com')).resolves.toEqual(
+      jpeg,
+    );
+    expect(send.mock.calls[1][0].input.Key).toBe(
+      'receipts/id.png.processed.jpg',
+    );
+    await expect(
+      service.preview('id', 'owner@example.com'),
+    ).resolves.toBeNull();
+    expect(client.destroy).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('ReceiptUploadsService', () => {
   it("does not reuse another user's upload id", async () => {
