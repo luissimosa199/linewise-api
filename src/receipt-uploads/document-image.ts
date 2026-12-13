@@ -175,15 +175,24 @@ async function sidewaysReceipt(image: sharp.Sharp) {
     .raw()
     .toBuffer({ resolveWithObject: true });
   if (info.width < 500 || info.width <= info.height) return;
-  const { width, height, trimOffsetLeft, trimOffsetTop } = (
-    await sharp(data, {
-      raw: { width: info.width, height: info.height, channels: 1 },
-    })
-      .threshold(150)
-      .trim({ threshold: 100 })
-      .raw()
-      .toBuffer({ resolveWithObject: true })
-  ).info;
+  // Sharp trims before thresholding. Count actual bright pixels instead,
+  // so JPEG noise and isolated highlights cannot expand the paper bounds.
+  const rows = new Uint32Array(info.height);
+  const columns = new Uint32Array(info.width);
+  for (let y = 0; y < info.height; y++) {
+    for (let x = 0; x < info.width; x++) {
+      if (data[y * info.width + x] > 150) {
+        rows[y]++;
+        columns[x]++;
+      }
+    }
+  }
+  const hasPaper = (span: number) => (count: number) => count > span * 0.01;
+  const left = columns.findIndex(hasPaper(info.height));
+  const top = rows.findIndex(hasPaper(info.width));
+  if (left < 0 || top < 0) return;
+  const width = columns.findLastIndex(hasPaper(info.height)) - left + 1;
+  const height = rows.findLastIndex(hasPaper(info.width)) - top + 1;
   if (
     width < height * 2 ||
     width < info.width * 0.6 ||
@@ -191,9 +200,6 @@ async function sidewaysReceipt(image: sharp.Sharp) {
     height > info.height * 0.85
   )
     return;
-  const left = -trimOffsetLeft;
-  const top = -trimOffsetTop;
-  if (!Number.isInteger(left) || !Number.isInteger(top)) return;
   // In a left-aligned receipt the description column carries more ink
   // than the price column. Ignore the shadow along the paper edges.
   let upper = 0,

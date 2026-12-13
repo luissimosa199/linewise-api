@@ -329,6 +329,23 @@ function reconcile(receipt: Receipt, text: string) {
     }
   }
 
+  // The footer repeats the discounts as one aggregate. Keep individual
+  // promotions even if OCR missed a product, but only with a printed check.
+  const discountSummary = lines
+    .map((line) => line.match(/^TOTAL DESCUENTOS\s+(-?[\d.]+,\d{2})$/i))
+    .find(Boolean);
+  const discountTotal = amount(discountSummary?.[1] ?? null);
+  if (
+    adjustments.length &&
+    discountTotal &&
+    adjustments
+      .reduce((sum, row) => sum.plus(row.total), new Amount(0))
+      .abs()
+      .eq(new Amount(discountTotal).abs())
+  ) {
+    receipt.adjustments = adjustments;
+  }
+
   const items = printedItems(lines);
   if (!items.length || ticket.total_amount === null) return;
   const subtotal = [...items, ...adjustments].reduce(
@@ -376,10 +393,17 @@ export function normalizeReceipt(value: unknown, text: string): Receipt {
       amount(item.price) ?? (normalizedQuantity === '1.000' ? total : null);
     return { ...item, quantity: normalizedQuantity, price, total };
   });
-  const adjustments = rows(groups.adjustments, adjustmentKeys).map((row) => ({
-    ...row,
-    total: amount(row.total),
-  }));
+  const adjustments = rows(groups.adjustments, adjustmentKeys)
+    .filter(
+      (row) =>
+        !/^(?:IVA\s+CONTENIDO|OTROS\s+IMPUESTOS\s+NACIONALES|IMP\.?\s*INTERNOS\s+IMPORTADOS)\b/i.test(
+          row.name?.trim() ?? '',
+        ),
+    )
+    .map((row) => ({
+      ...row,
+      total: amount(row.total),
+    }));
   const receipt: Receipt = { tickets: [ticket], items, adjustments };
   if (text.trim()) {
     reconcile(receipt, text);
