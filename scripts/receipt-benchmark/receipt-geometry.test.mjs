@@ -1,5 +1,5 @@
 import cvPromise from "@techstark/opencv-js";
-import { findPaper, annotateBoundary, warp } from "./receipt-geometry.mjs";
+import { findPaper, annotateBoundary, warp } from "../../src/receipt-uploads/receipt-geometry.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 const cv = await cvPromise;

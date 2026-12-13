@@ -3,11 +3,13 @@ import {
   ConflictException,
   Controller,
   Get,
+  Header,
   Headers,
   NotFoundException,
   Param,
   Post,
   Request,
+  StreamableFile,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -63,6 +65,19 @@ export class ReceiptUploadsController {
       throw new NotFoundException('Receipt upload not found.');
     }
     return job;
+  }
+
+  @Get(':id/preview')
+  @Header('Cache-Control', 'private, no-store')
+  async preview(@Request() req, @Param('id') id: string) {
+    const jpeg =
+      receiptId.test(id) &&
+      (await this.receipts.preview(id.toLowerCase(), req.user.username));
+    if (!jpeg) throw new NotFoundException('Receipt preview not found.');
+    return new StreamableFile(jpeg, {
+      type: 'image/jpeg',
+      length: jpeg.length,
+    });
   }
 
   @Post(':id/save')

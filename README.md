@@ -18,6 +18,7 @@ Register with `POST /auth/register` using a name, email and password of at least
 | `GET /profile` | Return the authenticated identity. |
 | `POST /receipt-uploads` | Send multipart field `photo` (JPEG, PNG or WebP, up to 8 MiB) and a UUID v4 in `Idempotency-Key`. Reuse the key only for an identical retry by the same account. |
 | `GET /receipt-uploads/:id` | Poll the owner's job for status, parsed data, error and linked ticket ID. |
+| `GET /receipt-uploads/:id/preview` | Return the processed JPEG for the owner of a completed upload. A missing preview, pending upload or different owner returns 404. |
 | `POST /receipt-uploads/:id/save` | Add the parsed receipt to the owner's ticket history. |
 | `GET /tickets?page=1&limit=10` | List the user's tickets. |
 | `GET /tickets/:id`, `DELETE /tickets/:id` | Retrieve or remove one owned ticket. |
@@ -73,8 +74,10 @@ Point the benchmark at a local photo directory. Compare providers with `--base-u
 
 | Path | Image preparation |
 | --- | --- |
-| [Worker](src/receipt-uploads/document-image.ts) | Applies camera orientation, resizes and flattens the background. For long, bright receipts on a dark background, it can crop the paper, infer reading direction from the denser description column and enhance contrast. It keeps the full frame when the evidence is weak. |
-| [Benchmark](scripts/receipt-benchmark/receipt-report.mjs) | Also detects paper boundaries, corrects perspective, estimates text orientation and adjusts lighting and contrast. It sends the prepared image to the extractor with `skipPrepare`. |
+| [Worker](src/receipt-uploads/document-image.ts) | Applies camera orientation and contrast filtering. It uses detected paper corners for perspective correction and the denser description column to infer reading direction. Nearly horizontal receipts on dark backgrounds use a simpler crop. |
+| [Benchmark](scripts/receipt-benchmark/receipt-report.mjs) | Shares paper detection and perspective correction with the worker. It uses Tesseract for orientation and estimates paper brightness across the page. |
+
+The worker stores the processed JPEG beside the original under `<object_key>.processed.jpg` in the same private bucket. It reduces previews above 4 MiB for the web proxy. The original stays intact. Include both objects in any retention or deletion policy. If the preview is missing, the scan page keeps the selected photo visible. Existing uploads do not need a database migration.
 
 Both paths use the [same extractor](src/receipt-uploads/receipt-extractor.ts). The December 7 local Qwen3-VL 4B report produced structured output for 17 photos. In 12 cases the line amounts and adjustments matched the total. Five lacked enough amounts to check. This historical result measures internal arithmetic consistency on those photos. Measuring field accuracy requires independently verified expected values.
 

@@ -545,6 +545,34 @@ export function warp(image, corners) {
     src.delete();
   }
 }
+// Only warp a supported paper outline. A text bounding box can cut off
+// faint prices. Near-axis landscape photos use the worker's ink-based crop.
+export function rectifyPhoto(data, width, height) {
+  const image = cv.matFromArray(height, width, cv.CV_8UC3, data);
+  try {
+    const { points, method } = findPaper(image);
+    if (!points || method === "text") return;
+    const [a, b, c, d] = points;
+    const w = Math.max(distance(a, b), distance(d, c));
+    const h = Math.max(distance(a, d), distance(b, c));
+    if (Math.min(w, h) < 120 || Math.max(w, h) < Math.max(width, height) * 0.5)
+      return;
+    const tilt = Math.max(
+      Math.abs(a.y - b.y) / w, Math.abs(c.y - d.y) / w,
+      Math.abs(a.x - d.x) / h, Math.abs(b.x - c.x) / h,
+    );
+    if (w > h && width > height && tilt < 0.06) return;
+    const page = warp(image, points);
+    try {
+      return { data: Buffer.from(page.data), width: page.cols, height: page.rows };
+    } finally {
+      page.delete();
+    }
+  } finally {
+    image.delete();
+  }
+}
+
 export function annotateBoundary(image, points) {
   const overlay = new cv.Mat();
   try {
