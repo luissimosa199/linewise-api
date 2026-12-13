@@ -1,357 +1,87 @@
-# Linewise (Ticket Scanner) - Core API & Worker Engine
+# Linewise API and receipt worker
 
-> **Chat-to-Webhook & ERP Document Router** — turn WhatsApp snaps, forwarded emails, and PDFs into math-verified line items in seconds.
+Linewise aims to turn documents received by chat, email or API into verified line items that teams can send to accounting systems. Today, the [web app](https://github.com/luissimosa199/linewise-page) uses this NestJS 12 API to upload one receipt photo, preview extracted data and save a ticket in the signed-in user's history.
 
-This repository is evolving from *Ticket Scanner* (a Cencosud supermarket invoice parser) into **Linewise**, a schema-strict document router. Full vision, architecture and roadmap: [docs/PRODUCT-BRIEF.md](docs/PRODUCT-BRIEF.md). The web app, playground and docs live in `tickerscanner-page`.
+## From a photo to a ticket
 
-## Status
+1. On `/scan`, the browser prepares an image up to 4 MiB. The Next.js proxy reads the HttpOnly `token` cookie and passes a bearer JWT to the API.
+2. The [upload service](src/receipt-uploads/receipt-uploads.service.ts) records ownership in PostgreSQL and writes the original upload to a private S3-compatible bucket. The job moves from `uploading` to `awaiting_parser`.
+3. A [separate worker](src/receipt-uploads/receipt-inference.worker.ts) claims the job, sets `processing`, downloads the image, and runs extraction. In the default two-pass mode it first transcribes the receipt, then structures that text. It writes `tickets`, `items` and `adjustments` to `receipt_uploads.parse_result`. Terminal failures have status `failed`.
+4. **`saved` means a preview exists.** Check the quantities, prices, discounts and final total before calling the save endpoint. The service can accept incomplete results and substitute zero for missing line amounts. A successful save links the upload to a `ticket_id`. Repeating the save returns the linked ticket.
 
-| | Today | Target |
-|---|---|---|
-| Input | Supermarket (Jumbo/Disco/Easy) invoice HTML posted by the client | WhatsApp, email, `POST /v1/extract`, ZIP/PDF batches; photos & PDFs |
-| Extraction | OpenAI parse into a fixed `Ticket` shape | Per-tenant strict JSON/Zod schemas, math & tax reconciliation, dedup, vendor memory |
-| Output | MongoDB storage, stats, item search | HMAC webhooks, Google Sheets, Drive/S3, NetSuite/QuickBooks, XLSX/CSV |
-| Stack | NestJS 10, TypeORM, JWT/Passport, OpenAI | + BullMQ/Redis, Sharp/OpenCV, OAuth vault, billing |
+## HTTP API
 
-## Target architecture
+Register with `POST /auth/register` using a name, email and password of at least six characters. Send email and password to `POST /auth/login` to obtain `access_token`. Use `Authorization: Bearer <access_token>` for every route below. Passport derives the account identity from the JWT.
 
-```text
-SourceAdapter (WhatsApp / Email / REST / ZIP)  ->  ExtractionPipeline  ->  SinkAdapter fan-out (on document.confirmed)
-```
+| Request | Behavior |
+| --- | --- |
+| `GET /profile` | Return the authenticated identity. |
+| `POST /receipt-uploads` | Send multipart field `photo` (JPEG, PNG or WebP, up to 8 MiB) and a UUID v4 in `Idempotency-Key`. Reuse the key only for an identical retry by the same account. |
+| `GET /receipt-uploads/:id` | Poll the owner's job for status, parsed data, error and linked ticket ID. |
+| `POST /receipt-uploads/:id/save` | Add the parsed receipt to the owner's ticket history. |
+| `GET /tickets?page=1&limit=10` | List the user's tickets. |
+| `GET /tickets/:id`, `DELETE /tickets/:id` | Retrieve or remove one owned ticket. |
+| `GET /items?term=coffee` | Search the user's line items. |
+| `GET /stats/mainStats`, `GET /stats/:stat` | Read account statistics. |
 
-Roadmap: **Wave 1** core engine (`wi-01`..`wi-13`: OAuth vault, plugin architecture, dynamic schemas, math reconciliation, vendor memory, dedup, batch splitter, sync/async API, signed webhooks, strip stitcher, hybrid PDF, vector vendor recovery, eval harness) -> **Wave 2** channels, sinks, billing & launch -> **Wave 3** MCP server, Xero/Odoo, folder watchers. Details in the brief.
+The [legacy guard](src/global/guards/deprecated.guard.ts) returns HTTP 410 for the old HTML intake routes `GET /fetch-html`, `POST /tickets` and `POST /tickets/save`.
 
-Existing modules map to the target: `tickets` -> documents, `items` -> line items, `open-ai` -> extractor, `fetch-html`/`html-to-markdown` -> legacy `SourceAdapter`.
+## Run locally
 
----
+Use Node.js 24.22.3 from [`.nvmrc`](.nvmrc). With nvm-windows, run `nvm install 24.22.3` and `nvm use 24.22.3`. Configure the API and worker in their environment or an untracked `.env.local`. Both processes need the same development database and bucket.
 
-## Current implementation (legacy Ticket Scanner API)
+| Component | Configuration |
+| --- | --- |
+| API | `PG_HOST`, `PG_PORT`, `PG_USERNAME`, `PG_PASSWORD`, `PG_DATABASE` and JWT signing key `SECRET`. `PORT` defaults to 3001. |
+| API and worker | `AWS_ENDPOINT_URL_S3`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`. Set `RECEIPT_BUCKET` on the API to override `uploads`. |
+| Worker | `RECEIPT_WORKER_DATABASE_URL` and `RECEIPT_INFERENCE_API_KEY`. See provider settings below. |
+| Web app | Set `NEXT_PUBLIC_LINEWISE_APP_URL` to the API origin, typically `http://localhost:3001`. |
 
-The sections below document what runs today. Endpoints under `/tickets` will be superseded by `POST /v1/extract`.
+Start with a PostgreSQL development branch containing the application's base tables. TypeORM schema synchronization is disabled. Apply the receipt migrations in order before starting the API. Existing uploads without an owner remain inaccessible through the authenticated endpoints.
 
-# Ticket Scanner - Backend
-
-Este es el backend para la aplicación Ticket Scanner. Provee una API REST desarrollada con [NestJS](https://nestjs.com/).
-
-## Descripción
-
-El backend expone endpoints para:
-
-- Autenticación y autorización de usuarios
-- Manejo de datos escaneados desde tickets
-- Generación de reportes y estadísticas
-
-## Utiliza:
-
-- Base de datos MongoDB
-- JWT para manejo de sesiones
-- Passport para autenticación
-- TypeORM para el mapeo de entidades a la DB
-
-## Entorno de desarrollo
-
-Node.js 24.22.3 es la versión mínima requerida (`package.json` permite versiones posteriores de Node 24). Usa la versión exacta indicada en `.nvmrc`.
-
-Con nvm-windows, ejecuta `nvm install 24.22.3` y `nvm use 24.22.3`.
-
-Node.js 24.22.3 incluye npm 11.19.1; instala las dependencias bloqueadas con `npm ci`.
-
-## Instalación
-
-```
-$ npm ci
-```
-
-## Ejecución
-
-```
-$ npm run start
-```
-
-Esto levanta el servidor en `http://localhost:3001`.
-
-## Testing
-
-```
-$ npm run test
-```
-
-Ejecuta test unitarios con Jest.
-
-## Deploy
-
-El proyecto incluye configuración para desplegar en un contenedor Docker.
-
-## Endpoints
-
-### Autenticación
-
-```
-POST /auth/login
-```
-
-Inicia sesión y retorna un JWT token de acceso.
-
-Parámetros:
-
-- `email`: Correo del usuario
-- `password`: Contraseña
-
-Ejemplo:
-
-```json
-{
-  "email": "john@email.com",
-  "password": "1234"
-}
-```
-
-### Verifica tu acceso
-
-```
-GET /profile
-```
-
-Retorna los datos del usuario autenticado.
-
-Requiere JWT token en Authorization header.
-
-### Registro de usuario
-
-```
-POST /auth/register
-```
-
-Crea una nueva cuenta de usuario.
-
-Parámetros:
-
-- `name`: Nombre del usuario
-- `email`: Email (debe ser único)
-- `password`: Contraseña
-
-Ejemplo:
-
-```json
-{
-  "name": "John Doe",
-  "email": "john@email.com",
-  "password": "1234"
-}
-```
-
-### Interfaces y objetos
-
-#### Ticket
-
-```
-Supermarket = 'DISCO' | 'JUMBO' | 'EASY'
-
-TicketItem {
-
-  name: string;
-
-  quantity: number;
-
-  price: number;
-
-  total: number;
-
-}
-
-Discounts {
-
-  desc_items: { desc_name: string, desc_amount: number }[];
-
-  disc_total: number;
-
-}
-
-Ticket {
-
-  logoLink: string;
-
-  totalAmount: number;
-
-  ticketItems: TicketItem[];
-
-  address: string;
-
-  date: string;
-
-  discounts: Discounts;
-
-  paymentMethod: string;
-
-  og_ticket_url: string;
-
-  supermarket: Supermarket;
-
-  user?: string;
-
-}
-```
-
-#### Usuario
-
-```
-User {
-
-  id: string;
-
-  email: string;
-
-  name: string;
-
-  password: string;
-
-  image?: string;
-
-}
-```
-
-#### Item (resultado de la búsqueda de items)
-
-```
-ItemsSearchResult {
-
-  name: string;
-
-  quantity: number;
-
-  price: number;
-
-  total: number;
-
-  logoLink: string;
-
-  date: string;
-
-  og_ticket_url: string;
-
-  supermarket: Supermarket;
-
-  ticketId: string;
-
-}
-
-```
-
-### Escaneo de tickets
-
-```
-POST /tickets
-```
-
-Crea un nuevo ticket escaneado.
-
-Parámetros:
-
-- `rawTicketHTML`: Texto HTML de la factura escaneada, el HTML debe ser solicitado en el cliente y enviado al servidor
-- `supermarket`: Nombre del supermercado en mayúsculas, actualmente se soporta "DISCO", "JUMBO" y "EASY"
-- `og_ticket_url`: URL de la factura digital.
-
-Devuelve un objeto "Ticket" sin "user"
-
-```
-POST /tickets/save
-```
-
-Parámetros:
-
-- `rawTicketHTML`: Texto HTML de la factura escaneada, el HTML debe ser solicitado en el cliente y enviado al servidor
-- `supermarket`: Nombre del supermercado en mayúsculas, actualmente se soporta "DISCO", "JUMBO" y "EASY"
-- `og_ticket_url`: URL de la factura digital.
-- `user`: Email del usuario
-
-Crea y guarda un nuevo ticket escaneado asociado al usuario autenticado.
-
-Requiere JWT token en Authorization header.
-
-### Obtener tickets
-
-```
-GET /tickets
-```
-
-Obtiene todos los tickets guardados del usuario autenticado.
-
-Requiere JWT token en Authorization header.
-
-```
-GET /tickets/:id
-```
-
-Obtiene un ticket por su ID, debe pertenecer al usuario autenticado.
-
-Requiere JWT token en Authorization header.
-
-### Eliminar ticket
-
-```
-DELETE /tickets/:id
-```
-
-Elimina un ticket por su ID, debe pertenecer al usuario autenticado.
-
-Requiere JWT token en Authorization header.
-
-### Búsqueda de productos
-
-```
-GET /items?term=:keyword
-```
-
-Busca productos en base a keyword, entre los tickets del usuario autenticado.
-
-Requiere JWT token en Authorization header.
-
----
-
-## Contribuciones
-
-Pull requests son bienvenidos. Para cambios mayores abrir un issue primero para discutir qué modificaciones realizar.
-
-Por consultas o issues contactar a simosa37@gmail.com
-
-
-## Carga de fotos de tickets
-
-En `/scan`, el navegador prepara una imagen JPEG, PNG o WebP de hasta 4 MiB y la envía como campo multipart `photo` a `POST /api/receipt-uploads`. Next lee la cookie HttpOnly `token` y reenvía la foto a `POST /receipt-uploads` con el JWT del usuario en `Authorization: Bearer`. La API admite hasta 8 MiB. Usá un UUID v4 en `Idempotency-Key` y reutilizalo para reintentar la misma foto con la misma cuenta.
-
-Aplicá en orden las migraciones `receipt_uploads.sql`, `receipt_inference.sql`, `receipt_ticket_link.sql` y `receipt_user_email.sql` del directorio `migrations/`. Las cargas anteriores sin propietario quedan inaccesibles desde la aplicación. La API lee `AWS_ENDPOINT_URL_S3`, `AWS_REGION`, `AWS_ACCESS_KEY_ID` y `AWS_SECRET_ACCESS_KEY` de la configuración de Neon. El bucket privado predeterminado es `uploads`, configurable con `RECEIPT_BUCKET`. El frontend usa su URL existente `NEXT_PUBLIC_TICKER_APP_URL`.
-
-`GET /receipt-uploads/:id` devuelve el estado de la carga y `POST /receipt-uploads/:id/save` guarda el ticket procesado. Ambas rutas requieren el JWT del propietario. La cola pasa por `awaiting_parser`, `processing` y `saved` o `failed`.
-
-### Worker de inferencia (local o cloud OpenAI-compatible)
-
-Aplicá `migrations/receipt_uploads.sql` si la tabla todavía no existe y luego aplicá `migrations/receipt_inference.sql`. Para desarrollo, usá la base y el bucket de staging de la misma rama de Neon.
-
-El pipeline de extracción de tickets (`document-image`, `receipt-normalization` y `receipt-extractor`) vive en `src/receipt-uploads/` y habla contra cualquier proveedor compatible con **OpenAI Chat Completions** (`POST /v1/chat/completions`) mediante `OpenAICompatibleProvider`:
-
-- **Local (`local-inference` + Ollama):**
-  - `RECEIPT_INFERENCE_BASE_URL=http://127.0.0.1:8765/v1` (default)
-  - `RECEIPT_INFERENCE_API_KEY=<misma clave que INFERENCE_API_KEY en local-inference>`
-  - `RECEIPT_INFERENCE_OCR_MODEL=qwen-vision`
-- **Vercel AI Gateway / Neon AI Gateway / OpenRouter:**
-  - `RECEIPT_INFERENCE_BASE_URL=https://ai-gateway.vercel.sh/v1` (o `https://openrouter.ai/api/v1` o la URL HTTPS de tu Neon AI Gateway)
-  - `RECEIPT_INFERENCE_API_KEY=<tu API key>`
-  - `RECEIPT_INFERENCE_OCR_MODEL=<modelo vision>` y opcionalmente `RECEIPT_INFERENCE_STRUCTURING_MODEL=<modelo JSON>`
-  - Opcional: `RECEIPT_INFERENCE_MODE=two-pass` (default) o `single-pass`, `RECEIPT_INFERENCE_TIMEOUT_MS`.
+1. [Upload jobs](migrations/receipt_uploads.sql)
+2. [Inference queue](migrations/receipt_inference.sql)
+3. [Ticket linkage](migrations/receipt_ticket_link.sql)
+4. [Account ownership](migrations/receipt_user_email.sql)
 
 ```sh
 npm ci
 npm run build
-npm run receipts:worker
+npm run start
 ```
 
-El worker requiere `RECEIPT_WORKER_DATABASE_URL` con la URL de PostgreSQL de la rama y las cuatro variables de almacenamiento S3/Neon. Descarga cada foto del bucket privado, prepara la imagen, ejecuta la extracción contra el proveedor configurado y guarda `tickets`, `items` y `adjustments` en `receipt_uploads.parse_result`. El estado `saved` indica que el JSON quedó persistido en la carga privada.
+In another terminal, run `npm run receipts:worker`. Rebuild after changing the worker because the command runs compiled JavaScript from `dist/`. The [Vercel container](Dockerfile.vercel) starts only the HTTP API.
 
-### Benchmark de fotos y modelos
+**Deployment detail.** The [storage client](src/receipt-uploads/receipt-storage.ts) reads `RECEIPT_AWS_ACCESS_KEY_ID` and `RECEIPT_AWS_SECRET_ACCESS_KEY` first, then falls back to the standard AWS variables. Set both receipt-specific variables in Vercel when the container omits the standard credentials.
+
+### Choose an inference provider
+
+The [provider](src/receipt-uploads/inference-provider.ts) sends OpenAI-compatible Chat Completions requests. For local inference, run Ollama and the [local gateway](https://github.com/luissimosa199/local-inference), then set `RECEIPT_INFERENCE_API_KEY` to the gateway's `INFERENCE_API_KEY`. The default base URL is `http://127.0.0.1:8765/v1` and the default model alias is `qwen-vision`.
+
+To evaluate a hosted provider, set `RECEIPT_INFERENCE_BASE_URL` to its HTTPS API base, supply its key and choose a vision model with `RECEIPT_INFERENCE_OCR_MODEL`. In `two-pass` mode, `RECEIPT_INFERENCE_STRUCTURING_MODEL` defaults to the OCR model. Set `RECEIPT_INFERENCE_MODE=single-pass` for direct image-to-JSON extraction. `RECEIPT_INFERENCE_TIMEOUT_MS` controls the request timeout.
+
+## Verify extraction quality
 
 ```sh
+npm test
+npm run test:geometry
 npm run build
 npm run receipts:benchmark -- ../samples --output results/receipt-report.html
 ```
 
-Podés pasar `--base-url`, `--ocr-model`, `--structuring-model` y `--mode two-pass|single-pass` para comparar precisión, reconciliación de importes, latencia y consumo de tokens entre Ollama local y proveedores cloud sobre las mismas muestras.
+Point the benchmark at a local photo directory. Compare providers with `--base-url`, `--ocr-model`, `--structuring-model` and `--mode`. The report includes image stages, two-pass OCR text, structured results, arithmetic checks, latency and token usage when available. Cached results live in `results/inference-cache/`.
+
+| Path | Image preparation |
+| --- | --- |
+| [Worker](src/receipt-uploads/document-image.ts) | Applies camera orientation, resizes and flattens the background. For long, bright receipts on a dark background, it can crop the paper, infer reading direction from the denser description column and enhance contrast. It keeps the full frame when the evidence is weak. |
+| [Benchmark](scripts/receipt-benchmark/receipt-report.mjs) | Also detects paper boundaries, corrects perspective, estimates text orientation and adjusts lighting and contrast. It sends the prepared image to the extractor with `skipPrepare`. |
+
+Both paths use the [same extractor](src/receipt-uploads/receipt-extractor.ts). The December 7 local Qwen3-VL 4B report produced structured output for 17 photos. In 12 cases the line amounts and adjustments matched the total. Five lacked enough amounts to check. This historical result measures internal arithmetic consistency on those photos. Measuring field accuracy requires independently verified expected values.
+
+## Where Linewise is headed
+
+The goal is to let a team forward a receipt or invoice once, resolve ambiguous fields and deliver confirmed data to several destinations. For example, a bookkeeper could review an uncertain discount, send a draft bill to accounting and archive the original with a link back to the transaction.
+
+- **Extraction and review.** Share image preparation between live jobs and evaluations. Compare accuracy, latency and cost on labeled examples. Flag missing or inconsistent totals for correction. Add multi-photo stitching, per-page digital and scanned PDF handling, and vendor-assisted recovery with provenance and confidence for inferred fields.
+- **Document routing.** Introduce tenant-specific schemas, duplicate detection, `POST /v1/extract`, signed webhooks and delivery replay. Confirmation would trigger delivery to configured destinations.
+- **Channels and integrations.** Add WhatsApp and email intake, spreadsheets, archives and draft accounting entries. The [product brief](docs/PRODUCT-BRIEF.md) describes the proposed architecture, delivery waves and longer-term integrations.
