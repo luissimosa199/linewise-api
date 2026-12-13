@@ -52,7 +52,7 @@ npm run start
 
 In another terminal, run `npm run receipts:worker`. Rebuild after changing the worker because the command runs compiled JavaScript from `dist/`. The [Vercel container](Dockerfile.vercel) starts only the HTTP API.
 
-**Deployment detail.** The deployed storage fix (`7e14a95`) reads `RECEIPT_AWS_ACCESS_KEY_ID` and `RECEIPT_AWS_SECRET_ACCESS_KEY` first because the Vercel container omitted the standard credential variables. The [storage client in this checkout](src/receipt-uploads/receipt-storage.ts) reads only the standard names. Include the fix in the next deployment if the environment supplies the receipt-specific names.
+**Deployment detail.** The [storage client](src/receipt-uploads/receipt-storage.ts) reads `RECEIPT_AWS_ACCESS_KEY_ID` and `RECEIPT_AWS_SECRET_ACCESS_KEY` first, then falls back to the standard AWS variables. Set both receipt-specific variables in Vercel when the container omits the standard credentials.
 
 ### Choose an inference provider
 
