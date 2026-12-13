@@ -153,6 +153,65 @@ describe('receipt normalization', () => {
     ).toBe('Model item');
   });
 
+  it('reconciles weighted items and repeated units with missing right-hand totals', () => {
+    const text = [
+      'DOM. COM. Intendente Garcia Silva 855',
+      'Suprema de pollo (10,50)',
+      '1,576x8.999,00 / 46614',
+      'PICADA PREMIUM (10,50)',
+      '0,592x23.439,00 / 48716',
+      'PICADA PREMIUM (10,50)',
+      '0,463x23.439,00 / 48716',
+      'Leche en polvo',
+      '1x13.600,00 / 12345',
+      'Copos de maiz',
+      '1x3.600,00 / 23456',
+      '35% Cereales -1.260,00',
+      'Cafe',
+      '2x16.500,00 / 34567',
+      '25% LA MORENITA -8.250,00',
+      'SUBTOTAL SIN DESCUENTOS 89.110,57',
+      'TOTAL 79.600,57',
+    ].join('\n');
+    const parsed = normalizeReceipt(sampleModelOutput(), text);
+    expect(parsed.tickets[0].address).toBe('Intendente Garcia Silva 855');
+    expect(parsed.items.map((row) => row.total)).toEqual([
+      '14182.42',
+      '13875.89',
+      '10852.26',
+      '13600.00',
+      '3600.00',
+      '33000.00',
+    ]);
+    expect(parsed.items[5].quantity).toBe('2.000');
+    expect(
+      normalizeReceipt(
+        sampleModelOutput(),
+        text.replace('79.600,57', '79.600,58'),
+      ).items[0].name,
+    ).toBe('Model item');
+  });
+
+  it('excludes tax disclosures and replaces the aggregate only with verified discounts', () => {
+    const output = {
+      ...sampleModelOutput(),
+      adjustments: [
+        { name: 'DESCUENTOS', total: '-9.510,00' },
+        { name: 'IVA Contenido', total: '10.759,28' },
+        { name: 'OTROS IMPUESTOS NACIONALES INDIRECTOS', total: '0,00' },
+      ],
+    };
+    const text =
+      '35% Cereales -1.260,00\n25% LA MORENITA -8.250,00\nSUBTOTAL SIN DESCUENTOS 89.110,57\nTOTAL DESCUENTOS -9.510,00';
+    expect(normalizeReceipt(output, text).adjustments).toEqual([
+      { name: '35% Cereales', total: '-1260.00' },
+      { name: '25% LA MORENITA', total: '-8250.00' },
+    ]);
+    expect(
+      normalizeReceipt(output, text.replace('8.250', '8.200')).adjustments,
+    ).toEqual([{ name: 'DESCUENTOS', total: '-9510.00' }]);
+  });
+
   it('recovers weighted line items without folding product codes into the price', () => {
     const receipt = normalizeReceipt(
       sampleModelOutput(),
@@ -170,6 +229,64 @@ describe('receipt normalization', () => {
 });
 
 describe('document image preparation', () => {
+  it('ignores background highlights outside the paper on a phone JPEG', async () => {
+    const input = await sharp(
+      Buffer.from(`<svg width="1200" height="900">
+        <rect width="1200" height="900" fill="#101010"/>
+        <rect x="100" y="110" width="100" height="40" fill="#888"/>
+        <rect x="500" y="790" width="5" height="5" fill="white"/>
+        <rect x="25" y="300" width="1150" height="250" fill="#eee"/>
+        <rect x="70" y="480" width="900" height="20" fill="#666"/>
+      </svg>`),
+    )
+      .jpeg({ quality: 80 })
+      .toBuffer();
+    const prepared = Buffer.from(
+      await prepareImage('image/jpeg', input),
+      'base64',
+    );
+    const { info, data } = await sharp(prepared)
+      .greyscale()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    expect(info.height / info.width).toBeCloseTo(4.6, 1);
+    const middle = Math.floor(info.height / 2) * info.width;
+    expect(data[middle + Math.round(info.width * 0.24)]).toBeLessThan(150);
+    expect(data[middle + Math.round(info.width * 0.76)]).toBeGreaterThan(200);
+  });
+
+  it('orients a sideways strip from either direction and keeps ambiguous photos intact', async () => {
+    const photo = sharp({
+      create: { width: 900, height: 600, channels: 3, background: 'black' },
+    }).composite([
+      {
+        input: Buffer.from(
+          '<svg width="800" height="200"><rect width="800" height="200" fill="white"/><rect x="40" y="145" width="680" height="15" fill="gray"/></svg>',
+        ),
+      },
+    ]);
+    const original = await photo.png().toBuffer();
+    const reversed = await sharp(original).rotate(180).png().toBuffer();
+    const prepared = await prepareImage('image/png', original);
+    expect(await prepareImage('image/png', reversed)).toBe(prepared);
+    const { width, height } = await sharp(
+      Buffer.from(prepared, 'base64'),
+    ).metadata();
+    expect(height).toBeGreaterThan(3 * width);
+    const blank = await sharp({
+      create: { width: 900, height: 600, channels: 3, background: 'white' },
+    })
+      .png()
+      .toBuffer();
+    const fallback = await prepareImage('image/png', blank);
+    expect(
+      await sharp(Buffer.from(fallback, 'base64')).metadata(),
+    ).toMatchObject({
+      width: 900,
+      height: 600,
+    });
+  });
+
   it('converts an EXIF-rotated image and rejects a mismatched content type', async () => {
     const jpeg = await sharp({
       create: { width: 10, height: 20, channels: 3, background: '#f00' },
