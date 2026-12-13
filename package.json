@@ -1,5 +1,5 @@
 {
-  "name": "ticker-scanner",
+  "name": "linewise-api",
   "version": "0.0.1",
   "description": "",
   "author": "",
@@ -56,7 +56,6 @@
     "reflect-metadata": "^0.1.13",
     "rxjs": "^7.8.1",
     "sharp": "0.35.6",
-    "ticker-scanner": "file:",
     "turndown": "^7.2.0",
     "typeorm": "^0.3.31",
     "undici": "^8.14.1",

@@ -166,6 +166,75 @@ async function renderPdf(body: Buffer, pageNumber: number): Promise<Buffer> {
   }
 }
 
+// Only reframe long, bright paper isolated against a dark background.
+// Keep the full image if the boundary or the direction of print is unclear.
+async function sidewaysReceipt(image: sharp.Sharp) {
+  const { data, info } = await image
+    .clone()
+    .greyscale()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  if (info.width < 500 || info.width <= info.height) return;
+  const { width, height, trimOffsetLeft, trimOffsetTop } = (
+    await sharp(data, {
+      raw: { width: info.width, height: info.height, channels: 1 },
+    })
+      .threshold(150)
+      .trim({ threshold: 100 })
+      .raw()
+      .toBuffer({ resolveWithObject: true })
+  ).info;
+  if (
+    width < height * 2 ||
+    width < info.width * 0.6 ||
+    height < 120 ||
+    height > info.height * 0.85
+  )
+    return;
+  const left = -trimOffsetLeft;
+  const top = -trimOffsetTop;
+  if (!Number.isInteger(left) || !Number.isInteger(top)) return;
+  // In a left-aligned receipt the description column carries more ink
+  // than the price column. Ignore the shadow along the paper edges.
+  let upper = 0,
+    lower = 0,
+    paper = 0;
+  for (let y = 0; y < height; y++) {
+    const row = (top + y) * info.width + left;
+    const fraction = y / height;
+    for (let x = 0; x < width; x++) {
+      const pixel = data[row + x];
+      if (pixel > 150) paper++;
+      if (pixel <= 60 || pixel >= 150) continue;
+      if (fraction > 0.1 && fraction < 0.3) upper++;
+      if (fraction > 0.7 && fraction < 0.9) lower++;
+    }
+  }
+  if (
+    paper < width * height * 0.75 ||
+    Math.max(upper, lower) < width * height * 0.004 ||
+    Math.max(upper, lower) < 1.5 * Math.min(upper, lower)
+  )
+    return;
+  const crop = await image
+    .clone()
+    .extract({ left, top, width, height })
+    .png()
+    .toBuffer();
+  return sharp(crop)
+    .rotate(lower > upper ? 90 : 270)
+    .resize({
+      width: Math.min(
+        Math.max(height, 580),
+        Math.floor((maxEdge * height) / width),
+      ),
+    })
+    .greyscale()
+    .linear(1.65, -83)
+    .jpeg({ quality: 95 })
+    .toBuffer();
+}
+
 export async function prepareImage(
   contentType: string,
   body: Buffer,
@@ -190,12 +259,15 @@ export async function prepareImage(
         'The file does not match its declared image type.',
       );
     }
-    const jpeg = await image
+    const prepared = image
       .autoOrient()
       .resize(maxEdge, maxEdge, { fit: 'inside', withoutEnlargement: true })
-      .flatten({ background: '#fff' })
-      .jpeg({ quality: 92 })
-      .toBuffer();
+      .flatten({ background: '#fff' });
+    const photo =
+      metadata.width > metadata.height || metadata.orientation > 4
+        ? await sidewaysReceipt(prepared)
+        : undefined;
+    const jpeg = photo ?? (await prepared.jpeg({ quality: 92 }).toBuffer());
     return jpeg.toString('base64');
   } catch (error) {
     if (error instanceof InferenceTerminalError) throw error;

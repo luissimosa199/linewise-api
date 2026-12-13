@@ -1,7 +1,7 @@
 # compiled output
 /dist
 /node_modules
-/ticker-scanner
+/linewise
 
 # Logs
 logs
@@ -37,7 +37,7 @@ lerna-debug.log*
 
 .env
 ormconfig.json
-ticker-scanner/bruno.json
+linewise/bruno.json
 
 .env.local
 .neon
