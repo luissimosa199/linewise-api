@@ -56,6 +56,26 @@ export class ReceiptUploadsController {
     return job;
   }
 
+  @Get()
+  @Header('Cache-Control', 'private, no-store')
+  inbox(@Request() req) {
+    return this.receipts.inbox(req.user.username);
+  }
+
+  @Get(':id/original')
+  @Header('Cache-Control', 'private, no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  async original(@Request() req, @Param('id') id: string) {
+    const photo =
+      receiptId.test(id) &&
+      (await this.receipts.original(id.toLowerCase(), req.user.username));
+    if (!photo) throw new NotFoundException('Receipt photo not found.');
+    return new StreamableFile(photo.bytes, {
+      type: photo.type,
+      length: photo.bytes.length,
+    });
+  }
+
   @Get(':id')
   async status(@Request() req, @Param('id') id: string) {
     const job =

@@ -17,7 +17,9 @@ Register with `POST /auth/register` using a name, email and password of at least
 | --- | --- |
 | `GET /profile` | Return the authenticated identity. |
 | `POST /receipt-uploads` | Send multipart field `photo` (JPEG, PNG or WebP, up to 8 MiB) and a UUID v4 in `Idempotency-Key`. Reuse the key only for an identical retry by the same account. |
+| `GET /receipt-uploads` | Return the newest 100 unfiled jobs belonging to this account, excluding incomplete transfers. Each entry uses the same shape as the status endpoint. |
 | `GET /receipt-uploads/:id` | Poll the owner's job for status, parsed data, error and linked ticket ID. |
+| `GET /receipt-uploads/:id/original` | Return the original JPEG, PNG or WebP for the owner of a completed upload. |
 | `GET /receipt-uploads/:id/preview` | Return the processed JPEG for the owner of a completed upload. A missing preview, pending upload or different owner returns 404. |
 | `POST /receipt-uploads/:id/save` | Add the parsed receipt to the owner's ticket history. |
 | `GET /tickets?page=1&limit=10` | List the user's tickets. |

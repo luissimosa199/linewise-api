@@ -137,7 +137,29 @@ export class ReceiptUploadsService {
     };
   }
 
-  async preview(id: string, userEmail: string): Promise<Buffer | null> {
+  inbox(userEmail: string) {
+    return this.database.query<ReceiptStatus[]>(
+      `SELECT id, status, parse_result, parse_error, ticket_id
+       FROM receipt_uploads WHERE user_email = $1 AND ticket_id IS NULL
+       AND status <> 'uploading' ORDER BY created_at DESC LIMIT 100`,
+      [userEmail],
+    );
+  }
+
+  async original(id: string, userEmail: string) {
+    const bytes = await this.readImage(id, userEmail, false);
+    return bytes ? { bytes, type: imageType(bytes).contentType } : null;
+  }
+
+  preview(id: string, userEmail: string) {
+    return this.readImage(id, userEmail, true);
+  }
+
+  private async readImage(
+    id: string,
+    userEmail: string,
+    processed: boolean,
+  ): Promise<Buffer | null> {
     const [job] = await this.database.query<
       { bucket: string; object_key: string }[]
     >(
@@ -151,7 +173,7 @@ export class ReceiptUploadsService {
       const { Body } = await client.send(
         new GetObjectCommand({
           Bucket: job.bucket,
-          Key: previewKey(job.object_key),
+          Key: processed ? previewKey(job.object_key) : job.object_key,
         }),
         { abortSignal: AbortSignal.timeout(15000) },
       );

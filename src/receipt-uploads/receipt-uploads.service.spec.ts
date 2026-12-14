@@ -8,6 +8,18 @@ describe('processed receipt previews', () => {
     jest.restoreAllMocks();
   });
 
+  it('lists only unfiled uploads owned by the caller', async () => {
+    const query = jest.fn().mockResolvedValue([]);
+    const service = new ReceiptUploadsService({
+      query,
+    } as unknown as DataSource);
+    await service.inbox('owner@example.com');
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('user_email = $1 AND ticket_id IS NULL'),
+      ['owner@example.com'],
+    );
+  });
+
   it('checks ownership and completion before accessing private storage', async () => {
     const client = jest.spyOn(storage, 'createReceiptStorage');
     const query = jest.fn().mockResolvedValue([]);
@@ -21,6 +33,9 @@ describe('processed receipt previews', () => {
       expect.stringContaining("user_email = $2 AND status = 'saved'"),
       ['id', 'other@example.com'],
     );
+    await expect(
+      service.original('id', 'other@example.com'),
+    ).resolves.toBeNull();
     expect(client).not.toHaveBeenCalled();
   });
 
@@ -58,7 +73,16 @@ describe('processed receipt previews', () => {
     await expect(
       service.preview('id', 'owner@example.com'),
     ).resolves.toBeNull();
-    expect(client.destroy).toHaveBeenCalledTimes(2);
+    const png = Buffer.from('89504e470d0a1a0a', 'hex');
+    send.mockResolvedValueOnce({
+      Body: { transformToByteArray: async () => png },
+    });
+    await expect(service.original('id', 'owner@example.com')).resolves.toEqual({
+      bytes: png,
+      type: 'image/png',
+    });
+    expect(send.mock.calls[3][0].input.Key).toBe(job.object_key);
+    expect(client.destroy).toHaveBeenCalledTimes(3);
   });
 });
 
