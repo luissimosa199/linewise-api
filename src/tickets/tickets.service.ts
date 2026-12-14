@@ -125,6 +125,8 @@ export class TicketsService {
           },
           order: {
             date: 'DESC',
+            // A purchase date can span pages. Break ties with a unique key.
+            id: 'DESC',
           },
           skip: (page - 1) * limit,
           take: limit,
