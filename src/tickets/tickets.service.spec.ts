@@ -161,6 +161,9 @@ describe('TicketsService', () => {
 
     const result = await service.findAll(user, page, limit);
 
+    expect(mockRepository.findAndCount).toHaveBeenCalledWith(
+      expect.objectContaining({ order: { date: 'DESC', id: 'DESC' } }),
+    );
     expect(result).toEqual(expectedResult);
   });
 
