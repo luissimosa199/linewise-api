@@ -12,6 +12,7 @@ import { SupermarketUtils } from 'src/utilities/supermarket.util';
 import { DataSource } from 'typeorm';
 import type { Receipt } from './receipt-normalization';
 import { createReceiptStorage, previewKey } from './receipt-storage';
+import { UpdateTicketDto } from '../tickets/dto/update-ticket.dto';
 
 export type ReceiptStatus = {
   id: string;
@@ -44,7 +45,10 @@ function imageType(body: Buffer) {
   throw new BadRequestException('Use a JPEG, PNG, or WebP photo.');
 }
 
-function toNumber(value: string | null | undefined, fallback = 0): number {
+function toNumber(
+  value: string | number | null | undefined,
+  fallback = 0,
+): number {
   if (value === null || value === undefined || value === '') return fallback;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
@@ -193,6 +197,8 @@ export class ReceiptUploadsService {
   async saveToTickets(
     id: string,
     userEmail: string,
+    overrides?: UpdateTicketDto,
+    idempotencyKey?: string,
   ): Promise<SaveReceiptResult> {
     return this.database.transaction(async (manager) => {
       const [job] = await manager.query<ReceiptStatus[]>(
@@ -218,7 +224,11 @@ export class ReceiptUploadsService {
       }
 
       const header = job.parse_result.tickets[0];
-      const rawSupermarket = (header.supermarket ?? '').trim();
+      const rawSupermarket = (
+        overrides?.supermarket ??
+        header.supermarket ??
+        ''
+      ).trim();
       const matchedSupermarket = rawSupermarket
         ? SupermarketUtils.getSupermarketFromName(rawSupermarket)
         : undefined;
@@ -227,57 +237,156 @@ export class ReceiptUploadsService {
         ? SupermarketUtils.getLogo(matchedSupermarket) ?? ''
         : '';
 
-      const items = job.parse_result.items ?? [];
-      const adjustments = job.parse_result.adjustments ?? [];
+      const parsedItems = job.parse_result.items ?? [];
+      const parsedAdjustments = job.parse_result.adjustments ?? [];
+      const itemsToSave = Array.isArray(overrides?.ticket_items)
+        ? overrides.ticket_items.map((item) => ({
+            name: item.name,
+            quantity: item.quantity,
+            price: item.price,
+            total: item.total,
+          }))
+        : parsedItems.map((item) => {
+            const quantity = toNumber(item.quantity, 1);
+            const total = toNumber(item.total, 0);
+            const price =
+              item.price !== null && item.price !== undefined
+                ? toNumber(item.price, 0)
+                : quantity > 0
+                ? Number((total / quantity).toFixed(2))
+                : total;
+            return {
+              name: (item.name ?? 'Producto').trim(),
+              quantity,
+              price,
+              total,
+            };
+          });
+
+      const discountsToSave = Array.isArray(overrides?.discounts)
+        ? overrides.discounts.map((d) => ({
+            desc_name: (d.desc_name ?? 'Descuento').trim(),
+            desc_amount: Math.abs(toNumber(d.desc_amount, 0)),
+          }))
+        : parsedAdjustments
+            .filter((adj) => toNumber(adj.total, 0) < 0)
+            .map((adj) => ({
+              desc_name: (adj.name ?? 'Descuento').trim(),
+              desc_amount: Math.abs(toNumber(adj.total, 0)),
+            }));
+
+      const inferredTaxes = parsedAdjustments
+        .filter((adj) => toNumber(adj.total, 0) > 0)
+        .reduce((sum, adj) => sum + toNumber(adj.total, 0), 0);
+
+      const taxes =
+        overrides?.taxes !== undefined
+          ? toNumber(overrides.taxes, 0)
+          : Number(inferredTaxes.toFixed(2));
+      const perceptions =
+        overrides?.perceptions !== undefined
+          ? toNumber(overrides.perceptions, 0)
+          : 0;
+      const discountSum = discountsToSave.reduce(
+        (sum, d) => sum + d.desc_amount,
+        0,
+      );
       const computedSum =
-        items.reduce((sum, item) => sum + toNumber(item.total), 0) +
-        adjustments.reduce((sum, adj) => sum + toNumber(adj.total), 0);
-      const totalAmount = toNumber(header.total_amount, computedSum);
-      const purchaseDate = header.date?.trim() || new Date().toISOString();
+        itemsToSave.reduce((sum, item) => sum + toNumber(item.total, 0), 0) +
+        taxes +
+        perceptions -
+        discountSum;
+
+      const totalAmount =
+        overrides?.total_amount !== undefined
+          ? toNumber(overrides.total_amount, computedSum)
+          : toNumber(header.total_amount, computedSum);
+      const purchaseDate =
+        (overrides?.date ?? header.date ?? '').trim() ||
+        new Date().toISOString();
+      const currency =
+        (overrides?.currency ?? (header as { currency?: string }).currency ?? 'ARS')
+          .trim()
+          .toUpperCase()
+          .slice(0, 8) || 'ARS';
+      const taxId = (
+        overrides?.tax_id ??
+        (header as { tax_id?: string }).tax_id ??
+        ''
+      ).trim();
+      const category = (overrides?.category ?? '').trim();
+      const reviewStatus = overrides?.review_status ?? 'needs_review';
+      const reviewDecisions = {
+        ...(overrides?.review_decisions ?? {}),
+        saved_at: new Date().toISOString(),
+        saved_by: userEmail,
+      };
+      const provenance = {
+        source: 'receipt_upload',
+        upload_id: job.id,
+        ...(overrides?.provenance ?? {}),
+      };
+      const normalizedKey = idempotencyKey?.trim() || null;
+
       const ticketId = randomUUID();
       const now = new Date();
 
       await manager.query(
         `INSERT INTO tickets
-          (id, logo_link, total_amount, address, date, payment_method, og_ticket_url, supermarket, user_email, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          (id, logo_link, total_amount, address, date, payment_method, og_ticket_url, supermarket,
+           currency, tax_id, category, taxes, perceptions, review_status, review_decisions, provenance,
+           receipt_upload_id, revision, last_idempotency_key, user_email, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                 $9, $10, $11, $12, $13, $14, $15::jsonb, $16::jsonb,
+                 $17, 1, $18, $19, $20, $21)`,
         [
           ticketId,
           logoLink,
           totalAmount,
-          (header.address ?? '').trim(),
+          (overrides?.address ?? header.address ?? '').trim(),
           purchaseDate,
-          (header.payment_method ?? '').trim(),
+          (overrides?.payment_method ?? header.payment_method ?? '').trim(),
           `receipt-upload:${job.id}`,
           supermarket,
+          currency,
+          taxId,
+          category,
+          taxes,
+          perceptions,
+          reviewStatus,
+          JSON.stringify(reviewDecisions),
+          JSON.stringify(provenance),
+          job.id,
+          normalizedKey,
           userEmail,
           now,
           now,
         ],
       );
 
-      for (const item of items) {
-        const quantity = toNumber(item.quantity, 1);
-        const total = toNumber(item.total, 0);
-        const price =
-          item.price !== null && item.price !== undefined
-            ? toNumber(item.price, 0)
-            : quantity > 0
-            ? Number((total / quantity).toFixed(2))
-            : total;
+      for (const item of itemsToSave) {
         await manager.query(
           `INSERT INTO ticket_items (name, quantity, price, total, ticket_id)
            VALUES ($1, $2, $3, $4, $5)`,
-          [(item.name ?? 'Producto').trim(), quantity, price, total, ticketId],
+          [
+            (item.name || 'Producto').trim(),
+            toNumber(item.quantity, 1),
+            toNumber(item.price, 0),
+            toNumber(item.total, 0),
+            ticketId,
+          ],
         );
       }
 
-      for (const adjustment of adjustments) {
-        const descAmount = Math.abs(toNumber(adjustment.total, 0));
+      for (const discount of discountsToSave) {
         await manager.query(
           `INSERT INTO discounts (desc_name, desc_amount, ticket_id)
            VALUES ($1, $2, $3)`,
-          [(adjustment.name ?? 'Descuento').trim(), descAmount, ticketId],
+          [
+            discount.desc_name || 'Descuento',
+            Math.abs(toNumber(discount.desc_amount, 0)),
+            ticketId,
+          ],
         );
       }
 

@@ -1,4 +1,29 @@
-import { PartialType } from '@nestjs/mapped-types';
-import { CreateTicketDto } from './create-ticket.dto';
+export interface ReviewedTicketItemInput {
+  name: string;
+  quantity: number;
+  price: number;
+  total: number;
+}
 
-export class UpdateTicketDto extends PartialType(CreateTicketDto) {}
+export interface ReviewedDiscountInput {
+  desc_name: string;
+  desc_amount: number;
+}
+
+export class UpdateTicketDto {
+  supermarket?: string;
+  address?: string;
+  date?: string;
+  payment_method?: string;
+  tax_id?: string;
+  currency?: string;
+  category?: string;
+  total_amount?: number;
+  taxes?: number;
+  perceptions?: number;
+  review_status?: 'verified' | 'needs_review';
+  review_decisions?: Record<string, unknown>;
+  provenance?: Record<string, unknown>;
+  ticket_items?: ReviewedTicketItemInput[];
+  discounts?: ReviewedDiscountInput[];
+}
