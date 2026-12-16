@@ -102,17 +102,25 @@ export class StatsService {
 
   async getTotalSpent(username: string) {
     try {
-      const result = await this.dataSource.query(
+      const result = await this.dataSource.query<
+        Array<{ currency: string; total: string | number }>
+      >(
         `
-        SELECT SUM(total_amount) AS total_spent
+        SELECT COALESCE(NULLIF(currency, ''), 'ARS') AS currency,
+               COALESCE(SUM(total_amount), 0) AS total
         FROM tickets
         WHERE user_email = $1
+        GROUP BY COALESCE(NULLIF(currency, ''), 'ARS')
+        ORDER BY currency ASC
         `,
         [username],
       );
 
-      return result[0].total_spent;
-    } catch (error) {
+      return result.map((row) => ({
+        currency: row.currency,
+        total: Number(Number(row.total).toFixed(2)),
+      }));
+    } catch {
       throw new Error('Failed to get total spent');
     }
   }
@@ -129,54 +137,78 @@ export class StatsService {
 
   async getTotalSpentLastYear(username: string) {
     try {
-      const result = await this.dataSource.query(
+      const result = await this.dataSource.query<
+        Array<{ currency: string; total: string | number }>
+      >(
         `
-        SELECT SUM(total_amount) AS total_spent_last_year
+        SELECT COALESCE(NULLIF(currency, ''), 'ARS') AS currency,
+               COALESCE(SUM(total_amount), 0) AS total
         FROM tickets
         WHERE user_email = $1
-          AND date >= NOW() - INTERVAL '12 months'
+          AND date::timestamptz >= NOW() - INTERVAL '12 months'
+        GROUP BY COALESCE(NULLIF(currency, ''), 'ARS')
+        ORDER BY currency ASC
         `,
         [username],
       );
 
-      return result[0].total_spent_last_year;
-    } catch (error) {
+      return result.map((row) => ({
+        currency: row.currency,
+        total: Number(Number(row.total).toFixed(2)),
+      }));
+    } catch {
       throw new Error('Failed to get total spent last year');
     }
   }
 
   async getTotalSpentLast90Days(username: string) {
     try {
-      const result = await this.dataSource.query(
+      const result = await this.dataSource.query<
+        Array<{ currency: string; total: string | number }>
+      >(
         `
-        SELECT SUM(total_amount) AS total_spent_last_90_days
+        SELECT COALESCE(NULLIF(currency, ''), 'ARS') AS currency,
+               COALESCE(SUM(total_amount), 0) AS total
         FROM tickets
         WHERE user_email = $1
-          AND date >= NOW() - INTERVAL '90 days'
+          AND date::timestamptz >= NOW() - INTERVAL '90 days'
+        GROUP BY COALESCE(NULLIF(currency, ''), 'ARS')
+        ORDER BY currency ASC
         `,
         [username],
       );
 
-      return result[0].total_spent_last_90_days;
-    } catch (error) {
+      return result.map((row) => ({
+        currency: row.currency,
+        total: Number(Number(row.total).toFixed(2)),
+      }));
+    } catch {
       throw new Error('Failed to get total spent last 90 days');
     }
   }
 
   async getTotalSpentLast30Days(username: string) {
     try {
-      const result = await this.dataSource.query(
+      const result = await this.dataSource.query<
+        Array<{ currency: string; total: string | number }>
+      >(
         `
-        SELECT SUM(total_amount) AS total_spent_last_30_days
+        SELECT COALESCE(NULLIF(currency, ''), 'ARS') AS currency,
+               COALESCE(SUM(total_amount), 0) AS total
         FROM tickets
         WHERE user_email = $1
-          AND date >= NOW() - INTERVAL '30 days'
+          AND date::timestamptz >= NOW() - INTERVAL '30 days'
+        GROUP BY COALESCE(NULLIF(currency, ''), 'ARS')
+        ORDER BY currency ASC
         `,
         [username],
       );
 
-      return result[0].total_spent_last_30_days;
-    } catch (error) {
+      return result.map((row) => ({
+        currency: row.currency,
+        total: Number(Number(row.total).toFixed(2)),
+      }));
+    } catch {
       throw new Error('Failed to get total spent last 30 days');
     }
   }
@@ -185,39 +217,48 @@ export class StatsService {
     try {
       const result = await this.dataSource.query(
         `
-        SELECT name,
-        SUM(quantity) AS Total_Quantity,
-        SUM(quantity * price) AS Total_Spent
-        FROM ticket_items
-        WHERE ticket_id IN (SELECT id FROM tickets WHERE user_email = $1)
-        GROUP BY name
-        ORDER BY Total_Quantity DESC
+        SELECT ti.name,
+               COALESCE(NULLIF(t.currency, ''), 'ARS') AS currency,
+               SUM(ti.quantity) AS total_quantity,
+               SUM(ti.quantity * ti.price) AS total_spent
+        FROM ticket_items ti
+        JOIN tickets t ON t.id = ti.ticket_id
+        WHERE t.user_email = $1
+        GROUP BY ti.name, COALESCE(NULLIF(t.currency, ''), 'ARS')
+        ORDER BY total_quantity DESC
         LIMIT 3
- 
         `,
         [username],
       );
 
       return result;
-    } catch (error) {
+    } catch {
       throw new Error('Failed to get most frequently bought items');
     }
   }
 
   async getTotalDiscount(username: string) {
     try {
-      const result = await this.dataSource.query(
+      const result = await this.dataSource.query<
+        Array<{ currency: string; total: string | number }>
+      >(
         `
-        SELECT SUM(d.desc_amount) as Total_Discount
+        SELECT COALESCE(NULLIF(t.currency, ''), 'ARS') AS currency,
+               COALESCE(SUM(d.desc_amount), 0) AS total
         FROM discounts d
         JOIN tickets t ON t.id = d.ticket_id
-        WHERE t.user_email = $1;
+        WHERE t.user_email = $1
+        GROUP BY COALESCE(NULLIF(t.currency, ''), 'ARS')
+        ORDER BY currency ASC
         `,
         [username],
       );
 
-      return result[0].total_discount;
-    } catch (error) {
+      return result.map((row) => ({
+        currency: row.currency,
+        total: Number(Number(row.total).toFixed(2)),
+      }));
+    } catch {
       throw new Error('Failed to get total discount');
     }
   }
@@ -246,26 +287,28 @@ export class StatsService {
         `
         WITH monthly_summary AS (
           SELECT
-            DATE_PART('month', date) AS month_number,
+            COALESCE(NULLIF(currency, ''), 'ARS') AS currency,
+            DATE_PART('month', date::timestamptz) AS month_number,
             CASE
-              WHEN DATE_PART('day', date) <= 15 THEN 'first_half'
+              WHEN DATE_PART('day', date::timestamptz) <= 15 THEN 'first_half'
               ELSE 'second_half'
             END AS half_month,
             SUM(total_amount) AS amount
           FROM tickets
           WHERE user_email = $1
-            AND date >= DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '3 months'
-            AND date < DATE_TRUNC('month', CURRENT_DATE)
-          GROUP BY month_number, half_month
+            AND date::timestamptz >= DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '3 months'
+            AND date::timestamptz < DATE_TRUNC('month', CURRENT_DATE)
+          GROUP BY COALESCE(NULLIF(currency, ''), 'ARS'), month_number, half_month
         )
         
         SELECT
+          currency,
           month_number,
           half_month,
           amount,
-          (amount / SUM(amount) OVER (PARTITION BY month_number)) * 100 AS percentage
+          (amount / NULLIF(SUM(amount) OVER (PARTITION BY currency, month_number), 0)) * 100 AS percentage
         FROM monthly_summary
-        ORDER BY month_number, half_month;        
+        ORDER BY currency, month_number, half_month;        
         `,
         [username],
       );

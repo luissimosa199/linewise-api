@@ -91,6 +91,39 @@ export class Ticket {
   @Column()
   supermarket: string;
 
+  @Column({ type: 'varchar', length: 8, default: 'ARS' })
+  currency: string;
+
+  @Column({ type: 'varchar', length: 64, default: '' })
+  tax_id: string;
+
+  @Column({ type: 'varchar', length: 128, default: '' })
+  category: string;
+
+  @Column({ type: 'numeric', precision: 10, scale: 2, default: 0 })
+  taxes: number;
+
+  @Column({ type: 'numeric', precision: 10, scale: 2, default: 0 })
+  perceptions: number;
+
+  @Column({ type: 'varchar', length: 32, default: 'needs_review' })
+  review_status: string;
+
+  @Column({ type: 'jsonb', default: () => "'{}'::jsonb" })
+  review_decisions: Record<string, unknown>;
+
+  @Column({ type: 'jsonb', default: () => "'{}'::jsonb" })
+  provenance: Record<string, unknown>;
+
+  @Column({ type: 'uuid', nullable: true })
+  receipt_upload_id: string | null;
+
+  @Column({ type: 'int', default: 1 })
+  revision: number;
+
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  last_idempotency_key: string | null;
+
   // Hidden from API responses; still usable in WHERE filters.
   @Column({ select: false })
   user_email?: string;

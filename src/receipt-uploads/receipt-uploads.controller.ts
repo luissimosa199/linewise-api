@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  Body,
   ConflictException,
   Controller,
   Get,
@@ -16,6 +17,7 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { UpdateTicketDto } from '../tickets/dto/update-ticket.dto';
 import { ReceiptUploadsService } from './receipt-uploads.service';
 
 const uploadLimit = 8 * 1024 * 1024;
@@ -101,10 +103,20 @@ export class ReceiptUploadsController {
   }
 
   @Post(':id/save')
-  async save(@Request() req, @Param('id') id: string) {
+  async save(
+    @Request() req,
+    @Param('id') id: string,
+    @Body() body?: UpdateTicketDto,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
     if (!receiptId.test(id)) {
       throw new NotFoundException('Receipt upload not found.');
     }
-    return this.receipts.saveToTickets(id.toLowerCase(), req.user.username);
+    return this.receipts.saveToTickets(
+      id.toLowerCase(),
+      req.user.username,
+      body,
+      idempotencyKey,
+    );
   }
 }

@@ -1,120 +1,34 @@
 import {
-  ConflictException,
   HttpStatus,
   Injectable,
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
-import { CreateTicketDto } from './dto/create-ticket.dto';
-import { TicketParserService } from 'src/utilities/ticket-parser/ticket-parser.service';
+import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { Discount, Ticket, TicketItem } from './entities/ticket.entity';
-import { InjectRepository } from '@nestjs/typeorm';
-import { DeepPartial, Repository } from 'typeorm';
-import { HtmlToMarkdownService } from 'src/html-to-markdown/html-to-markdown.service';
-import { OpenAiService } from 'src/open-ai/open-ai.service';
+import { UpdateTicketDto } from './dto/update-ticket.dto';
 import { SupermarketUtils } from 'src/utilities/supermarket.util';
+
+const UUID_FROM_URL = /^receipt-upload:([0-9a-f-]+)$/i;
+
+function toMoney(value: unknown, fallback = 0): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? Number(n.toFixed(2)) : fallback;
+}
 
 @Injectable()
 export class TicketsService {
   constructor(
-    protected readonly ticketParser: TicketParserService,
     @InjectRepository(Ticket)
     private ticketsRepository: Repository<Ticket>,
     @InjectRepository(TicketItem)
     private ticketItemRepository: Repository<TicketItem>,
     @InjectRepository(Discount)
     private discountRepository: Repository<Discount>,
-    private htmlToMarkdownService: HtmlToMarkdownService,
-    private readonly openAiService: OpenAiService,
+    @InjectDataSource()
+    private dataSource: DataSource,
   ) {}
-
-  // create(createTicketDto: CreateTicketDto) {
-  //   const parsedData = this.ticketParser.parse(
-  //     createTicketDto.supermarket,
-  //     createTicketDto.rawTicketHTML,
-  //     createTicketDto.og_ticket_url,
-  //   );
-
-  //   return { ...parsedData, supermarket: createTicketDto.supermarket };
-  // }
-
-  async create(createTicketDto: CreateTicketDto) {
-    const parsedData = this.htmlToMarkdownService.convertHtmlToMarkdown(
-      createTicketDto.rawTicketHTML,
-    );
-
-    const jsonRawData = await this.openAiService.parseTicketToJson(parsedData);
-
-    const ticketData = JSON.parse(jsonRawData) as Omit<
-      Ticket,
-      'id' | 'user_email' | 'date' | 'created_at' | 'updated_at'
-    >;
-
-    const date = new Date().toISOString();
-    const logo_link =
-      SupermarketUtils.getLogo(
-        SupermarketUtils.getSupermarketFromName(ticketData.supermarket),
-      ) || '';
-    const og_ticket_url = createTicketDto.og_ticket_url;
-    const supermarket =
-      SupermarketUtils.getSupermarketFromName(ticketData.supermarket) ||
-      ticketData.supermarket;
-
-    const isValid = this.validateTicketObject(ticketData);
-
-    if (isValid) {
-      return {
-        ...ticketData,
-        date,
-        logo_link,
-        og_ticket_url,
-        supermarket,
-      };
-    } else {
-      // handle failed validations
-    }
-  }
-
-  async createAndSave(createTicketDto: CreateTicketDto, user_email: string) {
-    const parsedData = this.ticketParser.parse(
-      createTicketDto.supermarket,
-      createTicketDto.rawTicketHTML,
-      createTicketDto.og_ticket_url,
-    );
-
-    const potentialDuplicate = await this.ticketsRepository.findOne({
-      where: {
-        og_ticket_url: createTicketDto.og_ticket_url,
-      },
-    });
-
-    if (potentialDuplicate) {
-      throw new ConflictException({
-        message: JSON.stringify({
-          id: potentialDuplicate.id,
-          message: 'Duplicated Ticket',
-        }),
-      });
-    }
-
-    const ticket = this.ticketsRepository.create({
-      ...parsedData,
-      user_email,
-      supermarket: createTicketDto.supermarket,
-      discount: parsedData.discount as DeepPartial<Discount>,
-    });
-
-    try {
-      const savedTicket = await this.createTicketAndRelatedData(
-        ticket,
-        parsedData.discount,
-      );
-
-      return { ...savedTicket, discount: parsedData.discount };
-    } catch (error) {
-      console.log(error);
-    }
-  }
 
   async findAll(username: string, page: number, limit: number) {
     try {
@@ -141,7 +55,7 @@ export class TicketsService {
       }
 
       const tickets = await Promise.all(
-        rawTicket.map((ticket) => this.toTicketResponse(ticket)),
+        rawTicket.map((ticket) => this.toTicketResponse(ticket, false)),
       );
 
       return {
@@ -150,15 +64,184 @@ export class TicketsService {
         page,
         limit,
       };
-    } catch (error) {
+    } catch {
       throw new InternalServerErrorException('Error retrieving tickets.');
     }
   }
 
   async findOne(id: string, user_email: string) {
     const ticket = await this.findOwnedTicket(id, user_email);
+    return ticket ? this.toTicketResponse(ticket, true) : null;
+  }
 
-    return ticket ? this.toTicketResponse(ticket) : null;
+  async update(
+    id: string,
+    user_email: string,
+    dto: UpdateTicketDto,
+    idempotencyKey?: string,
+  ) {
+    const normalizedKey = idempotencyKey?.trim() || null;
+
+    await this.dataSource.transaction(async (manager) => {
+      const [existing] = await manager.query<
+        Array<{
+          id: string;
+          supermarket: string;
+          address: string;
+          date: string;
+          payment_method: string;
+          tax_id: string;
+          currency: string;
+          category: string;
+          total_amount: string | number;
+          taxes: string | number;
+          perceptions: string | number;
+          review_status: string;
+          review_decisions: Record<string, unknown> | null;
+          provenance: Record<string, unknown> | null;
+          last_idempotency_key: string | null;
+          revision: number;
+        }>
+      >(
+        `SELECT id, supermarket, address, date, payment_method, tax_id, currency,
+                category, total_amount, taxes, perceptions, review_status,
+                review_decisions, provenance, last_idempotency_key, revision
+         FROM tickets
+         WHERE id = $1 AND user_email = $2
+         FOR UPDATE`,
+        [id, user_email],
+      );
+
+      if (!existing) {
+        throw new NotFoundException(
+          `Ticket #${id} not found or doesn't belong to user`,
+        );
+      }
+
+      if (normalizedKey && existing.last_idempotency_key === normalizedKey) {
+        return;
+      }
+
+      const rawSupermarket = (dto.supermarket ?? existing.supermarket ?? '').trim();
+      const matchedSupermarket = rawSupermarket
+        ? SupermarketUtils.getSupermarketFromName(rawSupermarket)
+        : undefined;
+      const supermarket = rawSupermarket || existing.supermarket || 'OTRO';
+      const logoLink = matchedSupermarket
+        ? SupermarketUtils.getLogo(matchedSupermarket) ?? ''
+        : undefined;
+
+      const currency = (dto.currency ?? existing.currency ?? 'ARS')
+        .trim()
+        .toUpperCase()
+        .slice(0, 8) || 'ARS';
+
+      const nextReviewDecisions = {
+        ...(existing.review_decisions ?? {}),
+        ...(dto.review_decisions ?? {}),
+        reviewed_at: new Date().toISOString(),
+        reviewed_by: user_email,
+      };
+
+      const nextProvenance = {
+        ...(existing.provenance ?? {}),
+        ...(dto.provenance ?? {}),
+      };
+
+      await manager.query(
+        `UPDATE tickets
+         SET supermarket = $2,
+             logo_link = COALESCE($3, logo_link),
+             address = $4,
+             date = $5,
+             payment_method = $6,
+             tax_id = $7,
+             currency = $8,
+             category = $9,
+             total_amount = $10,
+             taxes = $11,
+             perceptions = $12,
+             review_status = $13,
+             review_decisions = $14::jsonb,
+             provenance = $15::jsonb,
+             revision = revision + 1,
+             last_idempotency_key = $16,
+             updated_at = now()
+         WHERE id = $1`,
+        [
+          id,
+          supermarket,
+          logoLink ?? null,
+          (dto.address ?? existing.address ?? '').trim(),
+          (dto.date ?? existing.date ?? '').trim(),
+          (dto.payment_method ?? existing.payment_method ?? '').trim(),
+          (dto.tax_id ?? existing.tax_id ?? '').trim(),
+          currency,
+          (dto.category ?? existing.category ?? '').trim(),
+          dto.total_amount !== undefined
+            ? toMoney(dto.total_amount)
+            : toMoney(existing.total_amount),
+          dto.taxes !== undefined ? toMoney(dto.taxes) : toMoney(existing.taxes),
+          dto.perceptions !== undefined
+            ? toMoney(dto.perceptions)
+            : toMoney(existing.perceptions),
+          dto.review_status ?? existing.review_status ?? 'needs_review',
+          JSON.stringify(nextReviewDecisions),
+          JSON.stringify(nextProvenance),
+          normalizedKey,
+        ],
+      );
+
+      if (Array.isArray(dto.ticket_items)) {
+        await manager.query(`DELETE FROM ticket_items WHERE ticket_id = $1`, [
+          id,
+        ]);
+        for (const item of dto.ticket_items) {
+          const quantity = Number.isFinite(Number(item.quantity))
+            ? Number(Number(item.quantity).toFixed(3))
+            : 1;
+          const total = toMoney(item.total, 0);
+          const price =
+            item.price !== undefined && item.price !== null
+              ? toMoney(item.price, 0)
+              : quantity > 0
+              ? toMoney(total / quantity, 0)
+              : total;
+          await manager.query(
+            `INSERT INTO ticket_items (name, quantity, price, total, ticket_id)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [
+              (item.name ?? 'Producto').trim() || 'Producto',
+              quantity,
+              price,
+              total,
+              id,
+            ],
+          );
+        }
+      }
+
+      if (Array.isArray(dto.discounts)) {
+        await manager.query(`DELETE FROM discounts WHERE ticket_id = $1`, [id]);
+        for (const discount of dto.discounts) {
+          await manager.query(
+            `INSERT INTO discounts (desc_name, desc_amount, ticket_id)
+             VALUES ($1, $2, $3)`,
+            [
+              (discount.desc_name ?? 'Descuento').trim() || 'Descuento',
+              Math.abs(toMoney(discount.desc_amount, 0)),
+              id,
+            ],
+          );
+        }
+      }
+    });
+
+    const updated = await this.findOwnedTicket(id, user_email);
+    if (!updated) {
+      throw new NotFoundException(`Ticket #${id} not found`);
+    }
+    return this.toTicketResponse(updated, true);
   }
 
   async remove(id: string, user_email: string) {
@@ -171,60 +254,6 @@ export class TicketsService {
     return this.ticketsRepository.remove(ticket);
   }
 
-  async createTicketAndRelatedData(
-    ticketData: Ticket,
-    discount: { desc_items: { desc_name: string; desc_amount: number }[] },
-  ) {
-    const date = new Date().toISOString();
-    const ticket = this.ticketsRepository.create({
-      ...ticketData,
-      created_at: date,
-      updated_at: date,
-    });
-    const savedTicket = await this.ticketsRepository.save(ticket);
-
-    for (const item of ticketData.ticket_items) {
-      const ticketItem = this.ticketItemRepository.create({
-        ...item,
-        ticket: savedTicket,
-      });
-      await this.ticketItemRepository.save(ticketItem);
-    }
-
-    let savedDiscounts;
-
-    if (discount) {
-      savedDiscounts = await this.saveDiscountItems(
-        savedTicket.id,
-        discount.desc_items,
-      );
-    }
-
-    return { ...savedTicket, discount: savedDiscounts };
-  }
-
-  private async saveDiscountItems(ticketId: string, discItems: any) {
-    const savedDiscounts = [];
-
-    try {
-      for (const discountItem of discItems) {
-        const discount = this.discountRepository.create({
-          desc_name: discountItem.desc_name,
-          desc_amount: discountItem.desc_amount,
-          ticket: { id: ticketId },
-        });
-
-        const savedDiscount = await this.discountRepository.save(discount);
-        savedDiscounts.push(savedDiscount); // Store the saved discount in the array
-      }
-
-      return savedDiscounts; // Return the array of saved discounts
-    } catch (err) {
-      console.log(err);
-      throw new Error('Failed to save discounts.'); // Throw an exception for better error handling
-    }
-  }
-
   private findOwnedTicket(id: string, user_email: string) {
     return this.ticketsRepository.findOne({
       where: {
@@ -234,7 +263,10 @@ export class TicketsService {
     });
   }
 
-  private async toTicketResponse(ticket: Ticket) {
+  private async toTicketResponse(
+    ticket: Ticket,
+    includeOriginalExtraction: boolean,
+  ) {
     const [ticketItems, discountItems] = await Promise.all([
       this.ticketItemRepository.find({
         where: {
@@ -253,26 +285,48 @@ export class TicketsService {
     const ticketItemsAsNumbers = (ticketItems ?? []).map((item) => ({
       ...item,
       quantity: item.quantity !== null ? Number(item.quantity) : null,
-      price:
-        item.price !== null
-          ? parseFloat(parseFloat(String(item.price)).toFixed(2))
-          : null,
-      total:
-        item.total !== null
-          ? parseFloat(parseFloat(String(item.total)).toFixed(2))
-          : null,
+      price: item.price !== null ? toMoney(item.price) : null,
+      total: item.total !== null ? toMoney(item.total) : null,
     }));
 
     const discountItemsAsNumbers = (discountItems ?? []).map((item) => ({
       ...item,
-      desc_amount: parseFloat(parseFloat(String(item.desc_amount)).toFixed(2)),
+      desc_amount: toMoney(item.desc_amount),
     }));
+
+    const uploadId =
+      ticket.receipt_upload_id ??
+      UUID_FROM_URL.exec(ticket.og_ticket_url ?? '')?.[1] ??
+      null;
+
+    let originalExtraction: unknown = null;
+    if (includeOriginalExtraction && uploadId && this.dataSource) {
+      const [uploadRow] = await this.dataSource.query<
+        Array<{ parse_result: unknown }>
+      >(`SELECT parse_result FROM receipt_uploads WHERE id = $1`, [uploadId]);
+      originalExtraction = uploadRow?.parse_result ?? null;
+    }
 
     const publicTicket = { ...ticket };
     delete publicTicket.user_email;
+    delete publicTicket.last_idempotency_key;
 
     return {
       ...publicTicket,
+      currency: ticket.currency || 'ARS',
+      tax_id: ticket.tax_id ?? '',
+      category: ticket.category ?? '',
+      taxes: toMoney(ticket.taxes ?? 0),
+      perceptions: toMoney(ticket.perceptions ?? 0),
+      total_amount: toMoney(ticket.total_amount ?? 0),
+      review_status: ticket.review_status || 'needs_review',
+      review_decisions: ticket.review_decisions ?? {},
+      provenance: ticket.provenance ?? {},
+      receipt_upload_id: uploadId,
+      revision: ticket.revision ?? 1,
+      ...(includeOriginalExtraction
+        ? { original_extraction: originalExtraction }
+        : {}),
       ticket_items: ticketItemsAsNumbers,
       discount: {
         desc_items: discountItemsAsNumbers,
@@ -282,106 +336,5 @@ export class TicketsService {
         ),
       },
     };
-  }
-
-  private validateTicketObject(ticketObject) {
-    const schema = {
-      total_amount: 'number',
-      address: 'string',
-      payment_method: 'string',
-      supermarket: 'string',
-      ticket_items: 'array',
-      discount: 'object',
-    };
-
-    const itemSchema = {
-      name: 'string',
-      quantity: 'number',
-      price: 'number',
-      total: 'number',
-    };
-
-    const discountSchema = {
-      desc_items: 'array',
-      desc_total: 'number',
-    };
-
-    const descItemSchema = {
-      desc_name: 'string',
-      desc_amount: 'number',
-    };
-
-    function validateSchema(obj, schema, prefix) {
-      for (const key in schema) {
-        if (!obj.hasOwnProperty(key)) {
-          return { success: false, message: `Missing field: ${prefix}${key}` };
-        }
-
-        if (schema[key] === 'array') {
-          if (!Array.isArray(obj[key])) {
-            return {
-              success: false,
-              message: `Incorrect type for field: ${prefix}${key}. Expected array but got ${typeof obj[
-                key
-              ]}`,
-            };
-          }
-        } else if (schema[key] === 'object') {
-          if (typeof obj[key] !== 'object' || Array.isArray(obj[key])) {
-            return {
-              success: false,
-              message: `Incorrect type for field: ${prefix}${key}. Expected object but got ${typeof obj[
-                key
-              ]}`,
-            };
-          }
-        } else if (typeof obj[key] !== schema[key]) {
-          return {
-            success: false,
-            message: `Incorrect type for field: ${prefix}${key}. Expected ${
-              schema[key]
-            } but got ${typeof obj[key]}`,
-          };
-        }
-      }
-      return { success: true };
-    }
-
-    let result = validateSchema(ticketObject, schema, '');
-    if (!result.success) return result;
-
-    if (!Array.isArray(ticketObject.ticket_items)) {
-      return { success: false, message: 'ticket_items should be an array' };
-    }
-
-    for (let i = 0; i < ticketObject.ticket_items.length; i++) {
-      result = validateSchema(
-        ticketObject.ticket_items[i],
-        itemSchema,
-        `ticket_items[${i}].`,
-      );
-      if (!result.success) return result;
-    }
-
-    result = validateSchema(ticketObject.discount, discountSchema, 'discount.');
-    if (!result.success) return result;
-
-    if (!Array.isArray(ticketObject.discount.desc_items)) {
-      return {
-        success: false,
-        message: 'discount.desc_items should be an array',
-      };
-    }
-
-    for (let i = 0; i < ticketObject.discount.desc_items.length; i++) {
-      result = validateSchema(
-        ticketObject.discount.desc_items[i],
-        descItemSchema,
-        `discount.desc_items[${i}].`,
-      );
-      if (!result.success) return result;
-    }
-
-    return { success: true, message: 'Validation successful' };
   }
 }
