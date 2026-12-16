@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Client } from 'pg';
 
-const ORDERED_MIGRATIONS = [
+export const ORDERED_MIGRATIONS = [
   'receipt_uploads.sql',
   'receipt_inference.sql',
   'receipt_user_email.sql',
@@ -11,12 +11,28 @@ const ORDERED_MIGRATIONS = [
   'reviewed_bills.sql',
 ];
 
-const ADVISORY_LOCK_KEY = 40928173;
+export const ADVISORY_LOCK_KEY = 40928173;
+
+export interface MigrationClient {
+  connect(): Promise<void>;
+  query<T extends Record<string, any> = any>(
+    sql: string,
+    params?: unknown[],
+  ): Promise<{ rows: T[] }>;
+  end(): Promise<void>;
+}
 
 export interface MigrationOptions {
   migrationsDir?: string;
   force?: boolean;
   env?: NodeJS.ProcessEnv;
+  client?: MigrationClient;
+}
+
+export function computeMigrationChecksum(sql: string): string {
+  // Normalize CRLF so Windows and Linux compute identical SHA-256 checksums.
+  const normalized = sql.replace(/\r\n/g, '\n');
+  return createHash('sha256').update(normalized, 'utf8').digest('hex');
 }
 
 export function shouldRunMigrations(
@@ -24,10 +40,13 @@ export function shouldRunMigrations(
   force = false,
 ): boolean {
   if (force) return true;
-  if (env.RUN_MIGRATIONS === 'true') return true;
-  if (env.RUN_MIGRATIONS === 'false') return false;
   if (env.VERCEL_ENV === 'preview') return false;
-  return env.NODE_ENV === 'production';
+  if (env.RUN_MIGRATIONS === 'false') return false;
+  if (env.VERCEL_ENV === 'staging' || env.NODE_ENV === 'staging') {
+    return env.RUN_MIGRATIONS === 'true';
+  }
+  if (env.RUN_MIGRATIONS === 'true') return true;
+  return env.VERCEL_ENV === 'production' || env.NODE_ENV === 'production';
 }
 
 export function listMigrationFiles(migrationsDir: string): string[] {
@@ -42,7 +61,7 @@ export function listMigrationFiles(migrationsDir: string): string[] {
 }
 
 async function isLegacyMigrationAlreadyApplied(
-  client: Client,
+  client: MigrationClient,
   filename: string,
 ): Promise<boolean> {
   if (filename === 'receipt_uploads.sql') {
@@ -95,17 +114,25 @@ export async function runMigrations(
     return { applied: [], skipped: [] };
   }
 
-  const client = new Client({
-    host: env.PG_HOST,
-    port: env.PG_PORT ? Number(env.PG_PORT) : 5432,
-    user: env.PG_USERNAME,
-    password: env.PG_PASSWORD,
-    database: env.PG_DATABASE,
-    ssl:
-      env.PG_SSL === 'false'
-        ? false
-        : { rejectUnauthorized: env.PG_SSL_REJECT_UNAUTHORIZED !== 'false' },
-  });
+  const ssl =
+    env.PG_SSL === 'false'
+      ? false
+      : { rejectUnauthorized: env.PG_SSL_REJECT_UNAUTHORIZED !== 'false' };
+
+  const client: MigrationClient =
+    options.client ??
+    new Client(
+      !env.PG_HOST && env.DATABASE_URL
+        ? { connectionString: env.DATABASE_URL, ssl }
+        : {
+            host: env.PG_HOST,
+            port: env.PG_PORT ? Number(env.PG_PORT) : 5432,
+            user: env.PG_USERNAME,
+            password: env.PG_PASSWORD,
+            database: env.PG_DATABASE,
+            ssl,
+          },
+    );
 
   await client.connect();
   const applied: string[] = [];
@@ -125,13 +152,19 @@ export async function runMigrations(
     const files = listMigrationFiles(migrationsDir);
     for (const file of files) {
       const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-      const checksum = createHash('sha256').update(sql).digest('hex');
+      const checksum = computeMigrationChecksum(sql);
 
       const existing = await client.query<{ checksum: string }>(
         'SELECT checksum FROM schema_migrations WHERE id = $1',
         [file],
       );
       if (existing.rows.length > 0) {
+        const recordedChecksum = existing.rows[0].checksum;
+        if (recordedChecksum !== checksum) {
+          throw new Error(
+            `Checksum mismatch for applied migration "${file}": expected ${recordedChecksum}, got ${checksum}. Do not edit already-applied migrations; add a new migration file instead.`,
+          );
+        }
         skipped.push(file);
         continue;
       }
@@ -166,14 +199,18 @@ export async function runMigrations(
 
 if (require.main === module) {
   const force = process.argv.includes('--force');
-  runMigrations({ force })
-    .then(({ applied, skipped }) => {
-      console.log(
-        `Migrations complete. Applied: ${applied.length}, Skipped: ${skipped.length}`,
-      );
-    })
-    .catch((err) => {
-      console.error('Migration failed:', err);
-      process.exit(1);
-    });
+  if (!shouldRunMigrations(process.env, force)) {
+    console.log('Migrations skipped for current environment.');
+  } else {
+    runMigrations({ force })
+      .then(({ applied, skipped }) => {
+        console.log(
+          `Migrations complete. Applied: ${applied.length}, Skipped: ${skipped.length}`,
+        );
+      })
+      .catch((err) => {
+        console.error('Migration failed:', err);
+        process.exit(1);
+      });
+  }
 }
