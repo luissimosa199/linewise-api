@@ -39,6 +39,12 @@ export function computeMigrationChecksum(sql: string): string {
   return createHash('sha256').update(normalized, 'utf8').digest('hex');
 }
 
+export function computeLegacyCrlfChecksum(sql: string): string {
+  // Matches checksums recorded from Windows CRLF checkouts prior to LF normalization.
+  const crlf = sql.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
+  return createHash('sha256').update(crlf, 'utf8').digest('hex');
+}
+
 export function shouldRunMigrations(
   env: NodeJS.ProcessEnv = process.env,
   force = false,
@@ -165,9 +171,16 @@ export async function runMigrations(
       if (existing.rows.length > 0) {
         const recordedChecksum = existing.rows[0].checksum;
         if (recordedChecksum !== checksum) {
-          throw new Error(
-            `Checksum mismatch for applied migration "${file}": expected ${recordedChecksum}, got ${checksum}. Do not edit already-applied migrations; add a new migration file instead.`,
-          );
+          if (recordedChecksum === computeLegacyCrlfChecksum(sql)) {
+            await client.query(
+              'UPDATE schema_migrations SET checksum = $2 WHERE id = $1',
+              [file, checksum],
+            );
+          } else {
+            throw new Error(
+              `Checksum mismatch for applied migration "${file}": expected ${recordedChecksum}, got ${checksum}. Do not edit already-applied migrations; add a new migration file instead.`,
+            );
+          }
         }
         skipped.push(file);
         continue;
