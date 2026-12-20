@@ -4,6 +4,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
@@ -13,6 +14,7 @@ import { DataSource } from 'typeorm';
 import type { Receipt } from './receipt-normalization';
 import { createReceiptStorage, previewKey } from './receipt-storage';
 import { UpdateTicketDto } from '../tickets/dto/update-ticket.dto';
+import { VendorMemoryService } from '../vendor-memory/vendor-memory.service';
 
 export type ReceiptStatus = {
   id: string;
@@ -56,7 +58,10 @@ function toNumber(
 
 @Injectable()
 export class ReceiptUploadsService {
-  constructor(@InjectDataSource() private readonly database: DataSource) {}
+  constructor(
+    @InjectDataSource() private readonly database: DataSource,
+    @Optional() private readonly vendorMemory?: VendorMemoryService,
+  ) {}
 
   async upload(
     id: string,
@@ -224,19 +229,6 @@ export class ReceiptUploadsService {
       }
 
       const header = job.parse_result.tickets[0];
-      const rawSupermarket = (
-        overrides?.supermarket ??
-        header.supermarket ??
-        ''
-      ).trim();
-      const matchedSupermarket = rawSupermarket
-        ? SupermarketUtils.getSupermarketFromName(rawSupermarket)
-        : undefined;
-      const supermarket = matchedSupermarket ?? (rawSupermarket || 'OTRO');
-      const logoLink = matchedSupermarket
-        ? SupermarketUtils.getLogo(matchedSupermarket) ?? ''
-        : '';
-
       const parsedItems = job.parse_result.items ?? [];
       const parsedAdjustments = job.parse_result.adjustments ?? [];
       const itemsToSave = Array.isArray(overrides?.ticket_items)
@@ -318,8 +310,54 @@ export class ReceiptUploadsService {
         (header as { tax_id?: string }).tax_id ??
         ''
       ).trim();
-      const category = (overrides?.category ?? '').trim();
-      const reviewStatus = overrides?.review_status ?? 'needs_review';
+
+      let rawSupermarket = (
+        overrides?.supermarket ??
+        header.supermarket ??
+        ''
+      ).trim();
+      let category = (overrides?.category ?? '').trim();
+      let reviewStatus = overrides?.review_status ?? 'needs_review';
+      let vendorProvenance: Record<string, unknown> = {};
+
+      if (this.vendorMemory) {
+        const mathVerified =
+          itemsToSave.length > 0 &&
+          Math.round(computedSum * 100) === Math.round(totalAmount * 100);
+        const applied = await this.vendorMemory.applyRuleToDocument(
+          userEmail,
+          {
+            supermarket: rawSupermarket,
+            taxId,
+            category,
+            reviewStatus,
+            mathVerified,
+            explicitFields: {
+              supermarket: Boolean(overrides?.supermarket?.trim()),
+              category: Boolean(overrides?.category?.trim()),
+              reviewStatus: Boolean(overrides?.review_status),
+            },
+          },
+          manager,
+        );
+        if (applied.matched) {
+          if (applied.supermarket) rawSupermarket = applied.supermarket;
+          if (applied.category) category = applied.category;
+          if (applied.reviewStatus) {
+            reviewStatus = applied.reviewStatus as 'verified' | 'needs_review';
+          }
+          vendorProvenance = applied.provenancePatch;
+        }
+      }
+
+      const matchedSupermarket = rawSupermarket
+        ? SupermarketUtils.getSupermarketFromName(rawSupermarket)
+        : undefined;
+      const supermarket = matchedSupermarket ?? (rawSupermarket || 'OTRO');
+      const logoLink = matchedSupermarket
+        ? SupermarketUtils.getLogo(matchedSupermarket) ?? ''
+        : '';
+
       const reviewDecisions = {
         ...(overrides?.review_decisions ?? {}),
         saved_at: new Date().toISOString(),
@@ -328,6 +366,7 @@ export class ReceiptUploadsService {
       const provenance = {
         source: 'receipt_upload',
         upload_id: job.id,
+        ...vendorProvenance,
         ...(overrides?.provenance ?? {}),
       };
       const normalizedKey = idempotencyKey?.trim() || null;
@@ -398,6 +437,20 @@ export class ReceiptUploadsService {
         `UPDATE receipt_uploads SET ticket_id = $2, updated_at = now() WHERE id = $1`,
         [job.id, ticketId],
       );
+
+      if (overrides?.learn_vendor_rule && this.vendorMemory) {
+        if (taxId || supermarket) {
+          await this.vendorMemory.createOrUpsert(
+            userEmail,
+            {
+              match_tax_id: taxId || null,
+              canonical_vendor_name: supermarket || null,
+              default_category: category || null,
+            },
+            manager,
+          );
+        }
+      }
 
       return {
         id: job.id,
