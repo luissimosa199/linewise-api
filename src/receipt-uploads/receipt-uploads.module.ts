@@ -7,5 +7,6 @@ import { ReceiptUploadsService } from './receipt-uploads.service';
   imports: [VendorMemoryModule],
   controllers: [ReceiptUploadsController],
   providers: [ReceiptUploadsService],
+  exports: [ReceiptUploadsService],
 })
 export class ReceiptUploadsModule {}
