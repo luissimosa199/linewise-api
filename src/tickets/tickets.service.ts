@@ -12,6 +12,30 @@ import { SupermarketUtils } from 'src/utilities/supermarket.util';
 
 const UUID_FROM_URL = /^receipt-upload:([0-9a-f-]+)$/i;
 
+export type TicketListOptions = {
+  q?: string;
+  status?: string;
+  source?: string;
+  currency?: string;
+  sort?: string;
+};
+
+export type TicketsSummary = {
+  total_all: number;
+  needs_review_count: number;
+  verified_count: number;
+  touchless_count: number;
+  synced_this_month: number;
+  currencies: string[];
+};
+
+const SORT_ORDER_SQL: Record<string, string> = {
+  date_desc: 't.date DESC, t.id DESC',
+  date_asc: 't.date ASC, t.id DESC',
+  total_desc: 't.total_amount DESC, t.date DESC, t.id DESC',
+  total_asc: 't.total_amount ASC, t.date DESC, t.id DESC',
+};
+
 function toMoney(value: unknown, fallback = 0): number {
   const n = Number(value);
   return Number.isFinite(n) ? Number(n.toFixed(2)) : fallback;
@@ -30,42 +54,213 @@ export class TicketsService {
     private dataSource: DataSource,
   ) {}
 
-  async findAll(username: string, page: number, limit: number) {
-    try {
-      const [rawTicket, totalCount] = await this.ticketsRepository.findAndCount(
-        {
-          where: {
-            user_email: username,
-          },
-          order: {
-            date: 'DESC',
-            // A purchase date can span pages. Break ties with a unique key.
-            id: 'DESC',
-          },
-          skip: (page - 1) * limit,
-          take: limit,
-        },
-      );
+  async findAll(
+    username: string,
+    page: number,
+    limit: number,
+    options?: TicketListOptions,
+  ) {
+    const safePage = Number.isSafeInteger(page) && page > 0 ? page : 1;
+    const safeLimit =
+      Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 100) : 10;
+    const q = options?.q?.trim() || '';
+    const status = options?.status?.trim().toLowerCase() || '';
+    const source = options?.source?.trim().toLowerCase() || '';
+    const currency = options?.currency?.trim().toUpperCase() || '';
+    const sortKey =
+      options?.sort && SORT_ORDER_SQL[options.sort]
+        ? options.sort
+        : 'date_desc';
+    const hasFilterOrCustomSort = Boolean(
+      q ||
+        (status && status !== 'all' && status !== 'synced') ||
+        source ||
+        currency ||
+        sortKey !== 'date_desc',
+    );
 
-      if (!rawTicket || rawTicket.length === 0) {
+    try {
+      if (!hasFilterOrCustomSort) {
+        const [[rawTicket, totalCount], summary] = await Promise.all([
+          this.ticketsRepository.findAndCount({
+            where: {
+              user_email: username,
+            },
+            order: {
+              date: 'DESC',
+              // A purchase date can span pages. Break ties with a unique key.
+              id: 'DESC',
+            },
+            skip: (safePage - 1) * safeLimit,
+            take: safeLimit,
+          }),
+          this.getSummary(username),
+        ]);
+
+        if (!rawTicket || rawTicket.length === 0) {
+          if (safePage === 1 && totalCount === 0 && !options) {
+            return {
+              message: 'This user has no tickets yet.',
+              status: HttpStatus.NO_CONTENT,
+            };
+          }
+          return {
+            tickets: [],
+            total: totalCount,
+            page: safePage,
+            limit: safeLimit,
+            hasNextPage: false,
+            ...(summary ? { summary } : {}),
+          };
+        }
+
+        const tickets = await Promise.all(
+          rawTicket.map((ticket) => this.toTicketResponse(ticket, false)),
+        );
+
         return {
-          message: 'This user has no tickets yet.',
-          status: HttpStatus.NO_CONTENT,
+          tickets,
+          total: totalCount,
+          page: safePage,
+          limit: safeLimit,
+          hasNextPage: safePage * safeLimit < totalCount,
+          ...(summary ? { summary } : {}),
         };
       }
 
+      const conditions: string[] = ['t.user_email = $1'];
+      const params: unknown[] = [username];
+      const nextParam = (value: unknown) => {
+        params.push(value);
+        return `$${params.length}`;
+      };
+
+      if (status === 'needs_review') {
+        conditions.push(`t.review_status = 'needs_review'`);
+      } else if (status === 'verified') {
+        conditions.push(`t.review_status = 'verified'`);
+      } else if (status === 'duplicate') {
+        // Server-side duplicate classification is not yet persisted; return no saved rows.
+        conditions.push('FALSE');
+      }
+
+      if (source === 'photo') {
+        conditions.push(
+          `(t.receipt_upload_id IS NOT NULL OR t.og_ticket_url LIKE 'receipt-upload:%')`,
+        );
+      } else if (source === 'ticket') {
+        conditions.push(
+          `(t.receipt_upload_id IS NULL AND (t.og_ticket_url IS NULL OR t.og_ticket_url NOT LIKE 'receipt-upload:%'))`,
+        );
+      }
+
+      if (currency) {
+        const p = nextParam(currency);
+        conditions.push(`COALESCE(NULLIF(t.currency, ''), 'ARS') = ${p}`);
+      }
+
+      if (q) {
+        const p = nextParam(`%${q}%`);
+        conditions.push(
+          `(t.supermarket ILIKE ${p} OR t.address ILIKE ${p} OR t.tax_id ILIKE ${p} OR t.category ILIKE ${p} OR t.id::text ILIKE ${p} OR EXISTS (SELECT 1 FROM ticket_items ti WHERE ti.ticket_id = t.id AND ti.name ILIKE ${p}))`,
+        );
+      }
+
+      const whereSql = conditions.join(' AND ');
+      const orderSql = SORT_ORDER_SQL[sortKey];
+      const offset = (safePage - 1) * safeLimit;
+      const limitParam = nextParam(safeLimit);
+      const offsetParam = nextParam(offset);
+
+      const countParams = params.slice(0, params.length - 2);
+      const [rawTicket, countRows, summary] = await Promise.all([
+        this.dataSource.query<Ticket[]>(
+          `SELECT t.id, t.logo_link, t.total_amount, t.address, t.date,
+                  t.payment_method, t.og_ticket_url, t.supermarket,
+                  t.currency, t.tax_id, t.category, t.taxes, t.perceptions,
+                  t.review_status, t.review_decisions, t.provenance,
+                  t.receipt_upload_id, t.revision, t.created_at, t.updated_at
+           FROM tickets t
+           WHERE ${whereSql}
+           ORDER BY ${orderSql}
+           LIMIT ${limitParam} OFFSET ${offsetParam}`,
+          params,
+        ),
+        this.dataSource.query<Array<{ total: string | number }>>(
+          `SELECT COUNT(*)::int AS total FROM tickets t WHERE ${whereSql}`,
+          countParams,
+        ),
+        this.getSummary(username),
+      ]);
+
+      const totalCount = Number(countRows?.[0]?.total ?? 0);
       const tickets = await Promise.all(
-        rawTicket.map((ticket) => this.toTicketResponse(ticket, false)),
+        (rawTicket ?? []).map((ticket) => this.toTicketResponse(ticket, false)),
       );
 
       return {
         tickets,
         total: totalCount,
-        page,
-        limit,
+        page: safePage,
+        limit: safeLimit,
+        hasNextPage: safePage * safeLimit < totalCount,
+        ...(summary ? { summary } : {}),
       };
     } catch {
       throw new InternalServerErrorException('Error retrieving tickets.');
+    }
+  }
+
+  private async getSummary(username: string): Promise<TicketsSummary | null> {
+    if (!this.dataSource) return null;
+    try {
+      const [aggRows, currencyRows] = await Promise.all([
+        this.dataSource.query<
+          Array<{
+            total_all: string | number;
+            needs_review_count: string | number;
+            verified_count: string | number;
+            touchless_count: string | number;
+            synced_this_month: string | number;
+          }>
+        >(
+          `SELECT
+             COUNT(*)::int AS total_all,
+             COUNT(*) FILTER (WHERE review_status = 'needs_review')::int AS needs_review_count,
+             COUNT(*) FILTER (WHERE review_status = 'verified')::int AS verified_count,
+             COUNT(*) FILTER (
+               WHERE review_status = 'verified'
+                 AND COALESCE(review_decisions->>'reviewed_by', '') = ''
+             )::int AS touchless_count,
+             COUNT(*) FILTER (
+               WHERE date_trunc('month', created_at) = date_trunc('month', NOW())
+             )::int AS synced_this_month
+           FROM tickets
+           WHERE user_email = $1`,
+          [username],
+        ),
+        this.dataSource.query<Array<{ currency: string }>>(
+          `SELECT DISTINCT COALESCE(NULLIF(currency, ''), 'ARS') AS currency
+           FROM tickets
+           WHERE user_email = $1
+           ORDER BY currency ASC`,
+          [username],
+        ),
+      ]);
+      const agg = aggRows?.[0];
+      if (!agg) return null;
+      return {
+        total_all: Number(agg.total_all ?? 0),
+        needs_review_count: Number(agg.needs_review_count ?? 0),
+        verified_count: Number(agg.verified_count ?? 0),
+        touchless_count: Number(agg.touchless_count ?? 0),
+        synced_this_month: Number(agg.synced_this_month ?? 0),
+        currencies: (currencyRows ?? [])
+          .map((row) => row.currency)
+          .filter(Boolean),
+      };
+    } catch {
+      return null;
     }
   }
 
@@ -122,7 +317,11 @@ export class TicketsService {
         return;
       }
 
-      const rawSupermarket = (dto.supermarket ?? existing.supermarket ?? '').trim();
+      const rawSupermarket = (
+        dto.supermarket ??
+        existing.supermarket ??
+        ''
+      ).trim();
       const matchedSupermarket = rawSupermarket
         ? SupermarketUtils.getSupermarketFromName(rawSupermarket)
         : undefined;
@@ -131,10 +330,11 @@ export class TicketsService {
         ? SupermarketUtils.getLogo(matchedSupermarket) ?? ''
         : undefined;
 
-      const currency = (dto.currency ?? existing.currency ?? 'ARS')
-        .trim()
-        .toUpperCase()
-        .slice(0, 8) || 'ARS';
+      const currency =
+        (dto.currency ?? existing.currency ?? 'ARS')
+          .trim()
+          .toUpperCase()
+          .slice(0, 8) || 'ARS';
 
       const nextReviewDecisions = {
         ...(existing.review_decisions ?? {}),
@@ -181,7 +381,9 @@ export class TicketsService {
           dto.total_amount !== undefined
             ? toMoney(dto.total_amount)
             : toMoney(existing.total_amount),
-          dto.taxes !== undefined ? toMoney(dto.taxes) : toMoney(existing.taxes),
+          dto.taxes !== undefined
+            ? toMoney(dto.taxes)
+            : toMoney(existing.taxes),
           dto.perceptions !== undefined
             ? toMoney(dto.perceptions)
             : toMoney(existing.perceptions),

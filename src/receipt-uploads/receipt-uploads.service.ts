@@ -145,7 +145,7 @@ export class ReceiptUploadsService {
     return this.database.query<ReceiptStatus[]>(
       `SELECT id, status, parse_result, parse_error, ticket_id
        FROM receipt_uploads WHERE user_email = $1 AND ticket_id IS NULL
-       AND status <> 'uploading' ORDER BY created_at DESC LIMIT 100`,
+       AND status <> 'uploading' ORDER BY created_at DESC, id DESC LIMIT 100`,
       [userEmail],
     );
   }
@@ -305,7 +305,11 @@ export class ReceiptUploadsService {
         (overrides?.date ?? header.date ?? '').trim() ||
         new Date().toISOString();
       const currency =
-        (overrides?.currency ?? (header as { currency?: string }).currency ?? 'ARS')
+        (
+          overrides?.currency ??
+          (header as { currency?: string }).currency ??
+          'ARS'
+        )
           .trim()
           .toUpperCase()
           .slice(0, 8) || 'ARS';
