@@ -74,6 +74,37 @@ describe('TicketsController', () => {
     });
   });
 
+  it('should forward filter, sort, and clamped limit query params to findAll', async () => {
+    service.findAll.mockResolvedValue({
+      tickets: [],
+      total: 0,
+      page: 2,
+      limit: 100,
+      hasNextPage: false,
+    });
+
+    await controller.findAll({
+      user: { username: 'test@example.com' },
+      query: {
+        page: '2',
+        limit: '250',
+        q: 'cafe',
+        status: 'needs_review',
+        source: 'photo',
+        currency: 'ARS',
+        sort: 'date_asc',
+      },
+    });
+
+    expect(service.findAll).toHaveBeenCalledWith('test@example.com', 2, 100, {
+      q: 'cafe',
+      status: 'needs_review',
+      source: 'photo',
+      currency: 'ARS',
+      sort: 'date_asc',
+    });
+  });
+
   it('should find one ticket for a user', async () => {
     const username = 'luissimosaarg@gmail.com';
     const id = 'c755548e-c622-4f09-8446-80af4a4cdf54';

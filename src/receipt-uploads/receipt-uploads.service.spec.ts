@@ -15,7 +15,7 @@ describe('processed receipt previews', () => {
     } as unknown as DataSource);
     await service.inbox('owner@example.com');
     expect(query).toHaveBeenCalledWith(
-      expect.stringContaining('user_email = $1 AND ticket_id IS NULL'),
+      expect.stringContaining('ORDER BY created_at DESC, id DESC LIMIT 100'),
       ['owner@example.com'],
     );
   });
@@ -213,7 +213,9 @@ describe('ReceiptUploadsService', () => {
     expect(ticketInsert?.params[2]).toBe(2300);
     expect(ticketInsert?.params[7]).toBe('DISCO');
     expect(ticketInsert?.params[8]).toBe('ARS');
-    expect(ticketInsert?.params[16]).toBe('11111111-1111-4111-8111-111111111111');
+    expect(ticketInsert?.params[16]).toBe(
+      '11111111-1111-4111-8111-111111111111',
+    );
     expect(ticketInsert?.params[18]).toBe('demo@example.com');
 
     const discountInsert = queries.find((q) =>

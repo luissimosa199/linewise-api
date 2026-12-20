@@ -214,7 +214,14 @@ describe('TicketsService', () => {
 
     expect(mockManager.query).toHaveBeenCalledWith(
       expect.stringContaining('UPDATE tickets'),
-      expect.arrayContaining([id, 'Disco', 'USD', 'Groceries', 'verified', 'new-key']),
+      expect.arrayContaining([
+        id,
+        'Disco',
+        'USD',
+        'Groceries',
+        'verified',
+        'new-key',
+      ]),
     );
     expect(mockManager.query).toHaveBeenCalledWith(
       expect.stringContaining('DELETE FROM ticket_items'),
@@ -224,6 +231,66 @@ describe('TicketsService', () => {
       expect.stringContaining('DELETE FROM discounts'),
       [id],
     );
+  });
+
+  it('should filter, sort with id tie-breaker, clamp limit, and return summary', async () => {
+    const user = 'owner@example.com';
+    const mockTicket = {
+      id: '11111111-1111-4111-8111-111111111111',
+      created_at: new Date('2026-12-10T10:00:00.000Z'),
+      date: '2026-12-10',
+      supermarket: 'DISCO',
+      currency: 'USD',
+      total_amount: 55,
+      review_status: 'needs_review',
+    };
+
+    mockDataSource.query
+      .mockResolvedValueOnce([mockTicket])
+      .mockResolvedValueOnce([{ total: 15 }])
+      .mockResolvedValueOnce([
+        {
+          total_all: 40,
+          needs_review_count: 15,
+          verified_count: 25,
+          touchless_count: 20,
+          synced_this_month: 8,
+        },
+      ])
+      .mockResolvedValueOnce([{ currency: 'ARS' }, { currency: 'USD' }]);
+    mockRepository.find.mockResolvedValue([]);
+
+    const result = await service.findAll(user, 2, 500, {
+      q: 'disco',
+      status: 'needs_review',
+      source: 'photo',
+      currency: 'usd',
+      sort: 'total_desc',
+    });
+
+    const [selectSql, selectParams] = mockDataSource.query.mock.calls[0];
+    expect(selectSql).toContain(
+      'ORDER BY t.total_amount DESC, t.date DESC, t.id DESC',
+    );
+    expect(selectSql).toContain("t.review_status = 'needs_review'");
+    expect(selectSql).toContain('receipt_upload_id IS NOT NULL');
+    expect(selectSql).toContain('t.supermarket ILIKE');
+    expect(selectParams).toEqual([user, 'USD', '%disco%', 100, 100]);
+
+    expect(result).toMatchObject({
+      total: 15,
+      page: 2,
+      limit: 100,
+      hasNextPage: false,
+      summary: {
+        total_all: 40,
+        needs_review_count: 15,
+        verified_count: 25,
+        touchless_count: 20,
+        synced_this_month: 8,
+        currencies: ['ARS', 'USD'],
+      },
+    });
   });
 
   it('should return status 204 when no tickets are found', async () => {

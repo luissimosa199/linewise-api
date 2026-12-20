@@ -20,9 +20,32 @@ export class TicketsController {
 
   @Get()
   findAll(@Request() req) {
-    const page = Number(req.query.page ?? 1);
-    const limit = Number(req.query.limit ?? 10);
-    return this.ticketsService.findAll(req.user.username, page, limit);
+    const rawPage = Number(req.query.page ?? 1);
+    const rawLimit = Number(req.query.limit ?? 10);
+    const page = Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit =
+      Number.isSafeInteger(rawLimit) && rawLimit > 0
+        ? Math.min(rawLimit, 100)
+        : 10;
+    const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const status =
+      typeof req.query.status === 'string' ? req.query.status : undefined;
+    const source =
+      typeof req.query.source === 'string' ? req.query.source : undefined;
+    const currency =
+      typeof req.query.currency === 'string' ? req.query.currency : undefined;
+    const sort =
+      typeof req.query.sort === 'string' ? req.query.sort : undefined;
+    const hasOptions = Boolean(q || status || source || currency || sort);
+    return hasOptions
+      ? this.ticketsService.findAll(req.user.username, page, limit, {
+          q,
+          status,
+          source,
+          currency,
+          sort,
+        })
+      : this.ticketsService.findAll(req.user.username, page, limit);
   }
 
   @Get(':id')
