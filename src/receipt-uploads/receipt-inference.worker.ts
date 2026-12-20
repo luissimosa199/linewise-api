@@ -13,6 +13,7 @@ import {
 import { extractReceipt } from './receipt-extractor';
 import { createReceiptStorage, storePreview } from './receipt-storage';
 import { prepareReceiptJpeg } from './document-image';
+import { resolveCustomSchemaFromDb } from '../schemas/schemas.service';
 
 const maxAttempts = 8;
 const maxUpload = 8 * 1024 * 1024;
@@ -23,6 +24,7 @@ type Job = {
   object_key: string;
   content_type: string;
   parse_attempts: number;
+  user_email?: string | null;
 };
 
 async function claim(database: DataSource, token: string) {
@@ -49,7 +51,7 @@ async function claim(database: DataSource, token: string) {
          lease_token = $1, lease_expires_at = now() + interval '70 minutes',
          updated_at = now()
        FROM candidate WHERE uploads.id = candidate.id
-       RETURNING uploads.id, bucket, object_key, content_type, parse_attempts
+       RETURNING uploads.id, bucket, object_key, content_type, parse_attempts, user_email
      )
      SELECT * FROM claimed`,
     [token, maxAttempts],
@@ -102,6 +104,11 @@ async function processOne(
   try {
     const body = await downloadReceipt(job, storage);
     const jpeg = await prepareReceiptJpeg(job.content_type, body);
+    const customSchema = job.user_email
+      ? await resolveCustomSchemaFromDb(database, job.user_email).catch(
+          () => null,
+        )
+      : null;
     const extracted = await extractReceipt(inference.provider, {
       mediaType: 'image/jpeg',
       body: jpeg,
@@ -109,6 +116,7 @@ async function processOne(
       ocrModel: inference.ocrModel,
       structuringModel: inference.structuringModel,
       mode: inference.mode,
+      customSchema,
     });
     // A preview outage must not discard a successful extraction or rerun OCR.
     await storePreview(storage, job, jpeg).catch(() => {

@@ -4,14 +4,28 @@ import type {
   InferenceProvider,
 } from './inference-provider';
 import {
+  buildReceiptFormat,
+  buildReceiptPrompt,
   normalizeReceipt,
-  receiptFormat,
   receiptOcrPrompt,
-  receiptPrompt,
   type Receipt,
 } from './receipt-normalization';
+import {
+  receiptToCanonicalDocument,
+  validateCanonicalDocument,
+  type CanonicalDocument,
+  type SchemaValidationError,
+} from '../schemas/canonical-document.schema';
+import { validatePayloadAgainstJsonSchema } from '../schemas/schemas.service';
 
 export type ExtractionMode = 'two-pass' | 'single-pass';
+
+export type ActiveCustomSchema = {
+  id?: string;
+  version?: number;
+  name?: string;
+  json_schema: Record<string, unknown>;
+};
 
 export type ExtractReceiptInput = {
   mediaType: string;
@@ -21,10 +35,14 @@ export type ExtractReceiptInput = {
   structuringModel?: string;
   mode?: ExtractionMode;
   skipPrepare?: boolean;
+  customSchema?: ActiveCustomSchema | null;
 };
 
 export type ReceiptExtractionResult = {
   receipt: Receipt;
+  canonical: CanonicalDocument;
+  validationErrors: SchemaValidationError[];
+  reviewStatus: 'verified' | 'needs_review';
   transcript: string;
   ocrModel: string;
   structuringModel: string;
@@ -43,6 +61,60 @@ function parseStructuredJson(raw: string): unknown {
   return JSON.parse(unfenced);
 }
 
+function finalizeExtraction(
+  rawOutput: unknown,
+  transcript: string,
+  customSchema?: ActiveCustomSchema | null,
+): {
+  receipt: Receipt;
+  canonical: CanonicalDocument;
+  validationErrors: SchemaValidationError[];
+  reviewStatus: 'verified' | 'needs_review';
+} {
+  const receipt = normalizeReceipt(rawOutput, transcript);
+  const canonical = receiptToCanonicalDocument(receipt, {
+    customFields: receipt.custom_fields,
+  });
+
+  const validationErrors: SchemaValidationError[] = [];
+  const canonicalCheck = validateCanonicalDocument(canonical);
+  if (!canonicalCheck.valid) {
+    validationErrors.push(...canonicalCheck.errors);
+  }
+
+  if (customSchema) {
+    const customPayload = receipt.custom_fields ?? {};
+    const customCheck = validatePayloadAgainstJsonSchema(
+      customSchema.json_schema,
+      customPayload,
+    );
+    if (!customCheck.valid) {
+      validationErrors.push(
+        ...customCheck.errors.map((err) => ({
+          ...err,
+          path:
+            err.path === '$' ? 'custom_fields' : `custom_fields.${err.path}`,
+        })),
+      );
+    }
+    if (customSchema.id) receipt.schema_id = customSchema.id;
+    if (customSchema.version !== undefined) {
+      receipt.schema_version = customSchema.version;
+    }
+  }
+
+  const reviewStatus: 'verified' | 'needs_review' =
+    validationErrors.length > 0 ? 'needs_review' : 'verified';
+
+  receipt.canonical = canonical;
+  if (validationErrors.length > 0) {
+    receipt.validation_errors = validationErrors;
+    receipt.review_status = 'needs_review';
+  }
+
+  return { receipt, canonical, validationErrors, reviewStatus };
+}
+
 export async function extractReceipt(
   provider: InferenceProvider,
   input: ExtractReceiptInput,
@@ -53,6 +125,8 @@ export async function extractReceipt(
     ? input.body.toString('base64')
     : await prepareImage(input.mediaType, input.body, input.page ?? 1);
   const imageDataUrl = `data:image/jpeg;base64,${base64Image}`;
+  const systemPrompt = buildReceiptPrompt(input.customSchema);
+  const schemaFormat = buildReceiptFormat(input.customSchema?.json_schema);
 
   if (mode === 'single-pass') {
     const reply = await provider.chatCompletion({
@@ -60,7 +134,7 @@ export async function extractReceipt(
       temperature: 0,
       maxTokens: 4096,
       messages: [
-        { role: 'system', content: receiptPrompt },
+        { role: 'system', content: systemPrompt },
         {
           role: 'user',
           content: [
@@ -76,17 +150,21 @@ export async function extractReceipt(
         type: 'json_schema',
         json_schema: {
           name: 'receipt_extraction',
-          strict: true,
-          schema: receiptFormat,
+          strict: !input.customSchema,
+          schema: schemaFormat,
         },
       },
     });
     if (!reply.content.trim() || reply.finishReason === 'length') {
       throw new Error('The model returned an incomplete or invalid result.');
     }
-    const receipt = normalizeReceipt(parseStructuredJson(reply.content), '');
+    const finalized = finalizeExtraction(
+      parseStructuredJson(reply.content),
+      '',
+      input.customSchema,
+    );
     return {
-      receipt,
+      ...finalized,
       transcript: '',
       ocrModel: reply.model,
       structuringModel: reply.model,
@@ -126,15 +204,15 @@ export async function extractReceipt(
     temperature: 0,
     maxTokens: 4096,
     messages: [
-      { role: 'system', content: receiptPrompt },
+      { role: 'system', content: systemPrompt },
       { role: 'user', content: transcript },
     ],
     responseFormat: {
       type: 'json_schema',
       json_schema: {
         name: 'receipt_extraction',
-        strict: true,
-        schema: receiptFormat,
+        strict: !input.customSchema,
+        schema: schemaFormat,
       },
     },
   });
@@ -143,13 +221,14 @@ export async function extractReceipt(
     throw new Error('The model returned an incomplete structured receipt.');
   }
 
-  const receipt = normalizeReceipt(
+  const finalized = finalizeExtraction(
     parseStructuredJson(structured.content),
     transcript,
+    input.customSchema,
   );
 
   return {
-    receipt,
+    ...finalized,
     transcript,
     ocrModel: ocr.model,
     structuringModel: structured.model,

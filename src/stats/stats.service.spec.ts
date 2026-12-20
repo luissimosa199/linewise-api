@@ -1,6 +1,10 @@
 import { DataSource, Repository } from 'typeorm';
 import { StatsService } from './stats.service';
-import { Discount, Ticket, TicketItem } from '../tickets/entities/ticket.entity';
+import {
+  Discount,
+  Ticket,
+  TicketItem,
+} from '../tickets/entities/ticket.entity';
 
 describe('StatsService', () => {
   it('keeps spent and discount totals strictly separated by currency', async () => {
@@ -26,12 +30,12 @@ describe('StatsService', () => {
       { currency: 'ARS', total: 12500.5 },
       { currency: 'USD', total: 42 },
     ]);
-    await expect(service.getTotalDiscount('owner@example.com')).resolves.toEqual(
-      [
-        { currency: 'ARS', total: 150 },
-        { currency: 'USD', total: 5 },
-      ],
-    );
+    await expect(
+      service.getTotalDiscount('owner@example.com'),
+    ).resolves.toEqual([
+      { currency: 'ARS', total: 150 },
+      { currency: 'USD', total: 5 },
+    ]);
     expect(query).toHaveBeenNthCalledWith(
       1,
       expect.stringContaining("GROUP BY COALESCE(NULLIF(currency, ''), 'ARS')"),

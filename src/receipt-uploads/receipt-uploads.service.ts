@@ -317,6 +317,9 @@ export class ReceiptUploadsService {
         ''
       ).trim();
       let category = (overrides?.category ?? '').trim();
+      const hasValidationErrors =
+        Array.isArray(job.parse_result.validation_errors) &&
+        job.parse_result.validation_errors.length > 0;
       let reviewStatus = overrides?.review_status ?? 'needs_review';
       let vendorProvenance: Record<string, unknown> = {};
 
@@ -343,7 +346,7 @@ export class ReceiptUploadsService {
         if (applied.matched) {
           if (applied.supermarket) rawSupermarket = applied.supermarket;
           if (applied.category) category = applied.category;
-          if (applied.reviewStatus) {
+          if (applied.reviewStatus && !hasValidationErrors) {
             reviewStatus = applied.reviewStatus as 'verified' | 'needs_review';
           }
           vendorProvenance = applied.provenancePatch;
@@ -360,12 +363,24 @@ export class ReceiptUploadsService {
 
       const reviewDecisions = {
         ...(overrides?.review_decisions ?? {}),
+        ...(hasValidationErrors
+          ? { validation_errors: job.parse_result.validation_errors }
+          : {}),
         saved_at: new Date().toISOString(),
         saved_by: userEmail,
       };
       const provenance = {
         source: 'receipt_upload',
         upload_id: job.id,
+        ...(job.parse_result.schema_id
+          ? {
+              schema_id: job.parse_result.schema_id,
+              schema_version: job.parse_result.schema_version,
+            }
+          : {}),
+        ...(job.parse_result.custom_fields
+          ? { custom_fields: job.parse_result.custom_fields }
+          : {}),
         ...vendorProvenance,
         ...(overrides?.provenance ?? {}),
       };
