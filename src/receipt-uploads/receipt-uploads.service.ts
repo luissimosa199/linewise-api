@@ -319,15 +319,35 @@ export class ReceiptUploadsService {
         ''
       ).trim();
       const category = (overrides?.category ?? '').trim();
-      const reviewStatus = overrides?.review_status ?? 'needs_review';
+      const hasValidationErrors =
+        Array.isArray(job.parse_result.validation_errors) &&
+        job.parse_result.validation_errors.length > 0;
+      const reviewStatus =
+        overrides?.review_status ??
+        (hasValidationErrors ||
+        job.parse_result.review_status === 'needs_review'
+          ? 'needs_review'
+          : 'needs_review');
       const reviewDecisions = {
         ...(overrides?.review_decisions ?? {}),
+        ...(hasValidationErrors
+          ? { validation_errors: job.parse_result.validation_errors }
+          : {}),
         saved_at: new Date().toISOString(),
         saved_by: userEmail,
       };
       const provenance = {
         source: 'receipt_upload',
         upload_id: job.id,
+        ...(job.parse_result.schema_id
+          ? {
+              schema_id: job.parse_result.schema_id,
+              schema_version: job.parse_result.schema_version,
+            }
+          : {}),
+        ...(job.parse_result.custom_fields
+          ? { custom_fields: job.parse_result.custom_fields }
+          : {}),
         ...(overrides?.provenance ?? {}),
       };
       const normalizedKey = idempotencyKey?.trim() || null;

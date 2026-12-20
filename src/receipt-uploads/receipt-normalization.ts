@@ -1,4 +1,8 @@
 import { Decimal } from 'decimal.js';
+import type {
+  CanonicalDocument,
+  SchemaValidationError,
+} from '../schemas/canonical-document.schema';
 
 export type Ticket = {
   supermarket: string | null;
@@ -20,6 +24,12 @@ export type Receipt = {
   tickets: [Ticket];
   items: Item[];
   adjustments: Adjustment[];
+  custom_fields?: Record<string, unknown>;
+  canonical?: CanonicalDocument;
+  validation_errors?: SchemaValidationError[];
+  review_status?: 'verified' | 'needs_review';
+  schema_id?: string;
+  schema_version?: number;
 };
 
 const ticketKeys = [
@@ -58,6 +68,23 @@ export const receiptFormat: Record<string, unknown> = {
   additionalProperties: false,
 };
 
+export function buildReceiptFormat(
+  customSchema?: Record<string, unknown> | null,
+): Record<string, unknown> {
+  if (!customSchema) return receiptFormat;
+  const embedded = { ...customSchema };
+  delete embedded.$schema;
+  return {
+    type: 'object',
+    properties: {
+      ...(receiptFormat.properties as Record<string, unknown>),
+      custom_fields: embedded,
+    },
+    required: ['tickets', 'items', 'adjustments', 'custom_fields'],
+    additionalProperties: false,
+  };
+}
+
 export const receiptOcrPrompt =
   'Transcribe this Spanish receipt from the store name through TOTAL and payment. Preserve all lines exactly, especially quantity x price / SKU and the amount on the right. Do not include barcodes or reward data. Output plain text only.';
 
@@ -73,6 +100,19 @@ export const receiptPrompt = [
   'after x as unit price; never use the SKU. Include each discount once as a signed negative',
   'adjustment, omit repeated summaries, subtotals, tender, taxes and rewards. Never invent rows.',
 ].join('\n');
+
+export function buildReceiptPrompt(
+  customSchema?: { name?: string; json_schema: Record<string, unknown> } | null,
+): string {
+  if (!customSchema) return receiptPrompt;
+  const label = customSchema.name ? ` (${customSchema.name})` : '';
+  return [
+    receiptPrompt,
+    '',
+    `Additionally populate the "custom_fields" object strictly following this tenant JSON Schema${label}:`,
+    JSON.stringify(customSchema.json_schema),
+  ].join('\n');
+}
 
 const Amount = Decimal.clone({
   precision: 80,
@@ -404,7 +444,18 @@ export function normalizeReceipt(value: unknown, text: string): Receipt {
       ...row,
       total: amount(row.total),
     }));
-  const receipt: Receipt = { tickets: [ticket], items, adjustments };
+  const customFields =
+    groups.custom_fields &&
+    typeof groups.custom_fields === 'object' &&
+    !Array.isArray(groups.custom_fields)
+      ? (groups.custom_fields as Record<string, unknown>)
+      : undefined;
+  const receipt: Receipt = {
+    tickets: [ticket],
+    items,
+    adjustments,
+    ...(customFields ? { custom_fields: customFields } : {}),
+  };
   if (text.trim()) {
     reconcile(receipt, text);
   }
