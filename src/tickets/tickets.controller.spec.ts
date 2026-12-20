@@ -1,185 +1,159 @@
-import { parsedData } from './mocks/parsedData';
-import { sampleDto } from './mocks/sampleDto';
 import { Test, TestingModule } from '@nestjs/testing';
-import { TicketsController } from './tickets.controller';
-import { TicketParserService } from 'src/utilities/ticket-parser/ticket-parser.service';
-import { DiscoTicketParser } from 'src/utilities/ticket-parser/parsers/disco-ticket-parser.service';
+import { NotFoundException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { Discount, Ticket } from './entities/ticket.entity';
+import { TicketsController } from './tickets.controller';
 import { TicketsService } from './tickets.service';
-import { ConflictException, NotFoundException } from '@nestjs/common';
-import { CreateTicketDto } from './dto/create-ticket.dto';
-import { CotoTicketParser } from 'src/utilities/ticket-parser/parsers/coto-ticket-parser.service';
+import { Ticket } from './entities/ticket.entity';
+import { parsedData } from './mocks/parsedData';
 
 describe('TicketsController', () => {
   let controller: TicketsController;
-  let service: any;
-
-  const mockCreate: jest.Mock<Ticket, [CreateTicketDto]> = jest.fn();
-  const mockCreateAndSave: jest.Mock<
-    Promise<Ticket>,
-    [any, CreateTicketDto]
-  > = jest.fn();
-  const mockFindAll: jest.Mock<Promise<Ticket[]>> = jest.fn();
-  const mockfindOne: jest.Mock<Promise<Ticket>, [string]> = jest.fn();
-  const mockremove: jest.Mock<Promise<Ticket>, [string]> = jest.fn();
+  let service: {
+    findAll: jest.Mock;
+    findOne: jest.Mock;
+    update: jest.Mock;
+    remove: jest.Mock;
+  };
 
   beforeEach(async () => {
-    const mockRepository = {
-      create: jest.fn(),
+    service = {
       findAll: jest.fn(),
-      find: jest.fn(),
       findOne: jest.fn(),
-      createAndSave: jest.fn(),
+      update: jest.fn(),
       remove: jest.fn(),
-      save: jest.fn(),
-      findAndCount: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [TicketsController],
       providers: [
-        DiscoTicketParser,
-        TicketParserService,
-        CotoTicketParser,
         {
           provide: TicketsService,
-          useValue: {
-            create: mockCreate,
-            findAll: mockFindAll,
-            findOne: mockfindOne,
-            remove: mockremove,
-            createAndSave: mockCreateAndSave,
-          },
+          useValue: service,
         },
         {
           provide: getRepositoryToken(Ticket),
-          useValue: mockRepository,
+          useValue: {},
         },
       ],
     }).compile();
 
     controller = module.get<TicketsController>(TicketsController);
-    service = module.get<TicketsService>(TicketsService);
   });
 
-  const mockedTicket: Ticket = {
+  const mockedTicket = {
     ...parsedData,
     id: 'c755548e-c622-4f09-8446-80af4a4cdf54',
+    currency: 'ARS',
     created_at: new Date(),
     updated_at: new Date(),
-    discount: new Discount(),
-    generateId: function (): void {
-      throw new Error('Function not implemented.');
-    },
-    ticket_items: parsedData.ticket_items.map((item, index) => ({
-      ...item,
-      name: 'some-name',
-      price: 100,
-      quantity: 1,
-      total: 100,
-      id: index,
-      ticket_id: 'c755548e-c622-4f09-8446-80af4a4cdf54',
-      ticket: new Ticket(),
-    })),
   };
 
   it('should be defined', () => {
     expect(controller).toBeDefined();
   });
 
-  it('should create a ticket (create method)', async () => {
-    service.create.mockReturnValue(mockedTicket);
-
-    expect(controller.create(sampleDto)).toEqual(mockedTicket);
-  });
-
-  it('should create and save a ticket (createAndSave method)', async () => {
-    const user = 'test@example.com';
-    service.createAndSave.mockReturnValue(mockedTicket);
-    expect(
-      await controller.createAndSave({ user: { username: user } }, sampleDto),
-    ).toEqual(mockedTicket);
-  });
-
-  it('should throw ConflictException if ticket is duplicate', async () => {
-    const user = 'test@example.com';
-
-    jest
-      .spyOn(service, 'createAndSave')
-      .mockRejectedValue(new ConflictException('Duplicate ticket'));
-
-    await expect(
-      controller.createAndSave({ user: { username: user } }, sampleDto),
-    ).rejects.toThrow(ConflictException);
-  });
-
-  it('should find all tickets for a user (findAll method)', async () => {
+  it('should find all tickets for a user', async () => {
     const tickets = [mockedTicket, mockedTicket];
-    const user = 'test@example.com';
-    const total = tickets.length;
+    service.findAll.mockResolvedValue({
+      tickets,
+      total: tickets.length,
+      page: 1,
+      limit: 10,
+    });
 
-    // Adjust the mock to return an object instead of an array
-    service.findAll.mockResolvedValue({ tickets, total, page: 1, limit: 10 });
+    const result = await controller.findAll({
+      user: { username: 'test@example.com' },
+      query: {},
+    });
 
-    // Destructure the object returned by service.findAll
-    const {
-      tickets: resultTickets,
-      total: resultTotal,
-      page,
-      limit,
-    } = await controller.findAll({ user: { username: user }, query: {} });
-
-    expect(resultTickets).toEqual(tickets);
-    expect(resultTotal).toEqual(total);
-    expect(page).toEqual(1);
-    expect(limit).toEqual(10);
+    expect(result).toEqual({
+      tickets,
+      total: 2,
+      page: 1,
+      limit: 10,
+    });
   });
 
-  it('should find all tickets for a user (findOne method)', async () => {
+  it('should forward filter, sort, and clamped limit query params to findAll', async () => {
+    service.findAll.mockResolvedValue({
+      tickets: [],
+      total: 0,
+      page: 2,
+      limit: 100,
+      hasNextPage: false,
+    });
+
+    await controller.findAll({
+      user: { username: 'test@example.com' },
+      query: {
+        page: '2',
+        limit: '250',
+        q: 'cafe',
+        status: 'needs_review',
+        source: 'photo',
+        currency: 'ARS',
+        sort: 'date_asc',
+      },
+    });
+
+    expect(service.findAll).toHaveBeenCalledWith('test@example.com', 2, 100, {
+      q: 'cafe',
+      status: 'needs_review',
+      source: 'photo',
+      currency: 'ARS',
+      sort: 'date_asc',
+    });
+  });
+
+  it('should find one ticket for a user', async () => {
     const username = 'luissimosaarg@gmail.com';
     const id = 'c755548e-c622-4f09-8446-80af4a4cdf54';
-    const ticket = {
-      ...mockedTicket,
-      id: id,
-    };
+    service.findOne.mockResolvedValue(mockedTicket);
 
-    service.findOne.mockReturnValue(ticket);
     expect(await controller.findOne({ user: { username } }, id)).toEqual(
-      ticket,
+      mockedTicket,
     );
   });
 
-  it('should return null when no ticket is found (findOne method)', async () => {
+  it('should return null when no ticket is found', async () => {
+    service.findOne.mockResolvedValue(null);
+    expect(
+      await controller.findOne(
+        { user: { username: 'luissimosaarg@gmail.com' } },
+        'missing',
+      ),
+    ).toBeNull();
+  });
+
+  it('should update a ticket with idempotency key', async () => {
     const username = 'luissimosaarg@gmail.com';
     const id = 'c755548e-c622-4f09-8446-80af4a4cdf54';
+    const dto = { supermarket: 'COTO', currency: 'USD', category: 'Groceries' };
+    service.update.mockResolvedValue({ ...mockedTicket, ...dto });
 
-    service.findOne.mockResolvedValue(null);
-    expect(await controller.findOne({ user: { username } }, id)).toBeNull();
+    const result = await controller.update(
+      { user: { username } },
+      id,
+      dto,
+      'idem-123',
+    );
+    expect(service.update).toHaveBeenCalledWith(id, username, dto, 'idem-123');
+    expect(result).toMatchObject(dto);
   });
 
-  // remove
-  it('should remove a ticket for a user (remove method)', async () => {
+  it('should remove a ticket for a user', async () => {
     const username = 'luissimosaarg@gmail.com';
     const id = 'someObjectId';
-    const ticket = {
-      ...mockedTicket,
-      id: id,
-    };
-
-    service.remove.mockResolvedValue(ticket);
-    expect(await controller.remove({ user: { username } }, id)).toEqual(ticket);
+    service.remove.mockResolvedValue(mockedTicket);
+    expect(await controller.remove({ user: { username } }, id)).toEqual(
+      mockedTicket,
+    );
   });
 
-  it('should throw NotFoundException when trying to remove a non-existent ticket (remove method)', async () => {
-    const user = 'luissimosaarg@gmail.com';
-    const id = 'someObjectId';
-
+  it('should throw NotFoundException when removing a missing ticket', async () => {
     service.remove.mockRejectedValue(new NotFoundException());
-    await expect(service.remove(id, user)).rejects.toThrow(NotFoundException);
-  });
-
-  afterEach(() => {
-    jest.clearAllMocks();
+    await expect(
+      controller.remove({ user: { username: 'a@b.com' } }, 'missing'),
+    ).rejects.toThrow(NotFoundException);
   });
 });

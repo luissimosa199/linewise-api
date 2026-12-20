@@ -21,8 +21,9 @@ WORKDIR /home/node
 COPY --from=builder --chown=node:node /home/node/package*.json .
 COPY --from=builder --chown=node:node /home/node/node_modules/ ./node_modules
 COPY --from=builder --chown=node:node /home/node/dist/ ./dist
+COPY --from=builder --chown=node:node /home/node/migrations/ ./migrations
 
 ARG PORT
 EXPOSE ${PORT:-3001}
 
-CMD ["node", "dist/main.js"]
+CMD ["sh", "-c", "node dist/migrations/run-migrations.js && exec node dist/main.js"]
