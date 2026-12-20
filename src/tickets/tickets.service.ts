@@ -3,12 +3,14 @@ import {
   Injectable,
   InternalServerErrorException,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { Discount, Ticket, TicketItem } from './entities/ticket.entity';
 import { UpdateTicketDto } from './dto/update-ticket.dto';
 import { SupermarketUtils } from 'src/utilities/supermarket.util';
+import { VendorMemoryService } from '../vendor-memory/vendor-memory.service';
 
 const UUID_FROM_URL = /^receipt-upload:([0-9a-f-]+)$/i;
 
@@ -52,6 +54,8 @@ export class TicketsService {
     private discountRepository: Repository<Discount>,
     @InjectDataSource()
     private dataSource: DataSource,
+    @Optional()
+    private readonly vendorMemory?: VendorMemoryService,
   ) {}
 
   async findAll(
@@ -434,6 +438,26 @@ export class TicketsService {
               Math.abs(toMoney(discount.desc_amount, 0)),
               id,
             ],
+          );
+        }
+      }
+
+      if (dto.learn_vendor_rule && this.vendorMemory) {
+        const learnedTaxId = (dto.tax_id ?? existing.tax_id ?? '').trim();
+        const learnedCategory = (
+          dto.category ??
+          existing.category ??
+          ''
+        ).trim();
+        if (learnedTaxId || supermarket) {
+          await this.vendorMemory.createOrUpsert(
+            user_email,
+            {
+              match_tax_id: learnedTaxId || null,
+              canonical_vendor_name: supermarket || null,
+              default_category: learnedCategory || null,
+            },
+            manager,
           );
         }
       }

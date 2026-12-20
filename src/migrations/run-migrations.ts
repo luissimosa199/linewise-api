@@ -9,6 +9,9 @@ export const ORDERED_MIGRATIONS = [
   'receipt_user_email.sql',
   'receipt_ticket_link.sql',
   'reviewed_bills.sql',
+  'vendor_memory_rules.sql',
+  'custom_schemas.sql',
+  'inbound_email_channel.sql',
 ];
 
 export const ADVISORY_LOCK_KEY = 40928173;
