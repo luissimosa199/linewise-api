@@ -4,6 +4,7 @@ import * as path from 'path';
 import {
   ADVISORY_LOCK_KEY,
   ORDERED_MIGRATIONS,
+  computeLegacyCrlfChecksum,
   computeMigrationChecksum,
   listMigrationFiles,
   runMigrations,
@@ -54,6 +55,14 @@ function createMockClient(state?: Partial<MockDbState>) {
         const id = String(params?.[0]);
         const checksum = String(params?.[1]);
         if (!db.migrations.has(id)) {
+          db.migrations.set(id, checksum);
+        }
+        return { rows: [] };
+      }
+      if (sql.startsWith('UPDATE schema_migrations SET checksum = $2')) {
+        const id = String(params?.[0]);
+        const checksum = String(params?.[1]);
+        if (db.migrations.has(id)) {
           db.migrations.set(id, checksum);
         }
         return { rows: [] };
@@ -324,6 +333,34 @@ describe('run-migrations', () => {
     it('normalizes CRLF and LF to the same SHA-256 checksum', () => {
       expect(computeMigrationChecksum('SELECT 1;\r\nSELECT 2;\r\n')).toBe(
         computeMigrationChecksum('SELECT 1;\nSELECT 2;\n'),
+      );
+    });
+
+    it('self-heals legacy Windows CRLF checksums in schema_migrations without re-running SQL', async () => {
+      const sql =
+        'CREATE TABLE first_t (id int);\nCREATE INDEX idx_t ON first_t(id);\n';
+      const dir = makeTempMigrationsDir({
+        '01_first.sql': sql,
+        '02_new.sql': 'CREATE TABLE second_t (id int);\n',
+      });
+      const sharedMigrations = new Map<string, string>([
+        ['01_first.sql', computeLegacyCrlfChecksum(sql)],
+      ]);
+
+      const mock = createMockClient({ migrations: sharedMigrations });
+      const result = await runMigrations({
+        migrationsDir: dir,
+        env: { VERCEL_ENV: 'production' },
+        client: mock.client,
+      });
+
+      expect(result).toEqual({
+        applied: ['02_new.sql'],
+        skipped: ['01_first.sql'],
+      });
+      expect(mock.executedSql).toEqual(['CREATE TABLE second_t (id int);\n']);
+      expect(sharedMigrations.get('01_first.sql')).toBe(
+        computeMigrationChecksum(sql),
       );
     });
 
