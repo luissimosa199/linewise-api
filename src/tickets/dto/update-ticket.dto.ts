@@ -24,6 +24,7 @@ export class UpdateTicketDto {
   review_status?: 'verified' | 'needs_review';
   review_decisions?: Record<string, unknown>;
   provenance?: Record<string, unknown>;
+  learn_vendor_rule?: boolean;
   ticket_items?: ReviewedTicketItemInput[];
   discounts?: ReviewedDiscountInput[];
 }

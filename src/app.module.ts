@@ -15,6 +15,7 @@ import { HtmlToMarkdownModule } from './html-to-markdown/html-to-markdown.module
 
 import { ReceiptUploadsModule } from './receipt-uploads/receipt-uploads.module';
 import { SchemasModule } from './schemas/schemas.module';
+import { VendorMemoryModule } from './vendor-memory/vendor-memory.module';
 
 @Module({
   imports: [
@@ -22,6 +23,7 @@ import { SchemasModule } from './schemas/schemas.module';
     ConfigModule.forRoot({ envFilePath: ['.env.local', '.env'] }),
     ReceiptUploadsModule,
     SchemasModule,
+    VendorMemoryModule,
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
       useFactory: (configService: ConfigService) => ({
