@@ -16,7 +16,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { SupermarketUtils } from 'src/utilities/supermarket.util';
 import { DataSource } from 'typeorm';
 import type { Receipt } from './receipt-normalization';
-import { createReceiptStorage, pagePreviewKey } from './receipt-storage';
+import {
+  createReceiptStorage,
+  displayPreviewKey,
+  pagePreviewKey,
+} from './receipt-storage';
 import { UpdateTicketDto } from '../tickets/dto/update-ticket.dto';
 import { VendorMemoryService } from '../vendor-memory/vendor-memory.service';
 
@@ -166,22 +170,31 @@ export class ReceiptUploadsService {
   }
 
   async original(id: string, userEmail: string) {
-    const bytes = await this.readObject(id, userEmail, (key) => key);
-    return bytes ? { bytes, type: detectUploadType(bytes).contentType } : null;
+    const result = await this.readObject(id, userEmail, (key) => [
+      { key, type: null },
+    ]);
+    return result
+      ? { bytes: result.bytes, type: detectUploadType(result.bytes).contentType }
+      : null;
   }
 
   preview(id: string, userEmail: string, page = 1) {
     const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
     return this.readObject(id, userEmail, (key) =>
-      pagePreviewKey(key, safePage),
+      safePage === 1
+        ? [
+            { key: displayPreviewKey(key), type: 'image/webp' as const },
+            { key: pagePreviewKey(key, 1), type: 'image/jpeg' as const },
+          ]
+        : [{ key: pagePreviewKey(key, safePage), type: 'image/jpeg' as const }],
     );
   }
 
-  private async readObject(
+  private async readObject<T extends string | null>(
     id: string,
     userEmail: string,
-    resolveKey: (objectKey: string) => string,
-  ): Promise<Buffer | null> {
+    candidatesForKey: (objectKey: string) => Array<{ key: string; type: T }>,
+  ): Promise<{ bytes: Buffer; type: T } | null> {
     const [job] = await this.database.query<
       { bucket: string; object_key: string }[]
     >(
@@ -192,21 +205,32 @@ export class ReceiptUploadsService {
     if (!job) return null;
     const client = createReceiptStorage();
     try {
-      const { Body } = await client.send(
-        new GetObjectCommand({
-          Bucket: job.bucket,
-          Key: resolveKey(job.object_key),
-        }),
-        { abortSignal: AbortSignal.timeout(15000) },
-      );
-      return Body ? Buffer.from(await Body.transformToByteArray()) : null;
-    } catch (error) {
-      if (
-        error?.name === 'NoSuchKey' ||
-        error?.$metadata?.httpStatusCode === 404
-      )
-        return null;
-      throw new ServiceUnavailableException('Receipt preview unavailable.');
+      for (const candidate of candidatesForKey(job.object_key)) {
+        try {
+          const { Body } = await client.send(
+            new GetObjectCommand({
+              Bucket: job.bucket,
+              Key: candidate.key,
+            }),
+            { abortSignal: AbortSignal.timeout(15000) },
+          );
+          if (Body) {
+            return {
+              bytes: Buffer.from(await Body.transformToByteArray()),
+              type: candidate.type,
+            };
+          }
+        } catch (error) {
+          if (
+            error?.name === 'NoSuchKey' ||
+            error?.$metadata?.httpStatusCode === 404
+          ) {
+            continue;
+          }
+          throw new ServiceUnavailableException('Receipt preview unavailable.');
+        }
+      }
+      return null;
     } finally {
       client.destroy();
     }
@@ -241,7 +265,10 @@ export class ReceiptUploadsService {
           50,
           Math.max(1, Number(removed.parse_result?.page_count ?? 1) || 1),
         );
-        const keys = [removed.object_key];
+        const keys = [
+          removed.object_key,
+          displayPreviewKey(removed.object_key),
+        ];
         for (let page = 1; page <= pageCount; page++) {
           keys.push(pagePreviewKey(removed.object_key, page));
         }

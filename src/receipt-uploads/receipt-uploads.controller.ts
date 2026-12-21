@@ -116,13 +116,13 @@ export class ReceiptUploadsController {
         throw new NotFoundException('Receipt preview not found.');
       }
     }
-    const jpeg =
+    const preview =
       receiptId.test(id) &&
       (await this.receipts.preview(id.toLowerCase(), req.user.username, page));
-    if (!jpeg) throw new NotFoundException('Receipt preview not found.');
-    return new StreamableFile(jpeg, {
-      type: 'image/jpeg',
-      length: jpeg.length,
+    if (!preview) throw new NotFoundException('Receipt preview not found.');
+    return new StreamableFile(preview.bytes, {
+      type: preview.type,
+      length: preview.bytes.length,
     });
   }
 
