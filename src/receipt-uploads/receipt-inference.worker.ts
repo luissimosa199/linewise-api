@@ -13,10 +13,12 @@ import {
 import { extractPdfReceipt, extractReceipt } from './receipt-extractor';
 import {
   createReceiptStorage,
+  storeDisplayPreview,
   storePagePreviews,
   storePreview,
 } from './receipt-storage';
 import { extractPdfDocument, prepareReceiptJpeg } from './document-image';
+import { prepareReceiptDisplayWebp } from './receipt-display';
 import { resolveCustomSchemaFromDb } from '../schemas/schemas.service';
 
 const maxAttempts = 8;
@@ -113,7 +115,6 @@ async function processOne(
           () => null,
         )
       : null;
-
     if (job.content_type === 'application/pdf') {
       const pdf = await extractPdfDocument(body, maxPdfPages);
       const extracted = await extractPdfReceipt(inference.provider, {
@@ -128,7 +129,9 @@ async function processOne(
       outcome = { result: extracted.receipt };
     } else {
       const jpeg = await prepareReceiptJpeg(job.content_type, body);
-      const extracted = await extractReceipt(inference.provider, {
+      // Start OCR/VLM extraction first so network/model latency begins immediately,
+      // and generate the human-display WebP concurrently in the background.
+      const extractionPromise = extractReceipt(inference.provider, {
         mediaType: 'image/jpeg',
         body: jpeg,
         skipPrepare: true,
@@ -137,12 +140,37 @@ async function processOne(
         mode: inference.mode,
         customSchema,
       });
+      const displayPromise = prepareReceiptDisplayWebp(
+        job.content_type,
+        body,
+      ).catch((error) => {
+        console.warn(
+          'Could not prepare the display receipt preview:',
+          String(error).slice(0, 300),
+        );
+        return null;
+      });
+      let extracted: Awaited<typeof extractionPromise>;
+      try {
+        extracted = await extractionPromise;
+      } finally {
+        // Let any in-flight WASM work settle before claiming the next job.
+        await displayPromise;
+      }
+      const display = await displayPromise;
       extracted.receipt.page_count = 1;
       extracted.receipt.source_content_type = job.content_type;
-      // A preview outage must not discard a successful extraction or rerun OCR.
-      await storePreview(storage, job, jpeg).catch(() => {
-        console.warn('Could not store the processed receipt preview.');
-      });
+      // Preview outages must not discard a successful extraction or rerun OCR.
+      await Promise.all([
+        storePreview(storage, job, jpeg).catch(() => {
+          console.warn('Could not store the processed receipt preview.');
+        }),
+        display
+          ? storeDisplayPreview(storage, job, display.buffer).catch(() => {
+              console.warn('Could not store the display receipt preview.');
+            })
+          : Promise.resolve(),
+      ]);
       outcome = { result: extracted.receipt };
     }
   } catch (error) {
