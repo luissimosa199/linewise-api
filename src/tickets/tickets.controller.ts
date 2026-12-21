@@ -9,7 +9,7 @@ import {
   Request,
   UseGuards,
 } from '@nestjs/common';
-import { TicketsService } from './tickets.service';
+import { type BulkReviewDto, TicketsService } from './tickets.service';
 import { UpdateTicketDto } from './dto/update-ticket.dto';
 import { JwtAuthGuard } from 'src/auth/jwt-auth.guard';
 
@@ -51,6 +51,11 @@ export class TicketsController {
   @Get(':id')
   findOne(@Request() req, @Param('id') id: string) {
     return this.ticketsService.findOne(id, req.user.username);
+  }
+
+  @Patch('bulk-review')
+  bulkReview(@Request() req, @Body() body: BulkReviewDto) {
+    return this.ticketsService.bulkReview(req.user.username, body);
   }
 
   @Patch(':id')

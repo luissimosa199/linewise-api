@@ -19,9 +19,10 @@ describe('processed receipt previews', () => {
     } as unknown as DataSource);
     await service.inbox('owner@example.com');
     expect(query).toHaveBeenCalledWith(
-      expect.stringContaining('ORDER BY created_at DESC, id DESC LIMIT 100'),
+      expect.stringContaining('ORDER BY created_at DESC, id DESC'),
       ['owner@example.com'],
     );
+    expect(query.mock.calls[0][0]).not.toContain('LIMIT 100');
   });
 
   it('checks ownership and completion before accessing private storage', async () => {
