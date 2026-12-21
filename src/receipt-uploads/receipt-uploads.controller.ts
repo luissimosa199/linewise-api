@@ -20,6 +20,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { UpdateTicketDto } from '../tickets/dto/update-ticket.dto';
+import type { ResolveDuplicateAction } from './dedup-guard.service';
 import { ReceiptUploadsService } from './receipt-uploads.service';
 
 const uploadLimit = 15 * 1024 * 1024;
@@ -41,6 +42,7 @@ export class ReceiptUploadsController {
     @Request() req,
     @Headers('idempotency-key') id: string | undefined,
     @UploadedFile() file: { buffer: Buffer } | undefined,
+    @Query('force') force?: string,
   ) {
     if (!id || !receiptId.test(id)) {
       throw new BadRequestException('A valid upload ID is required.');
@@ -53,6 +55,7 @@ export class ReceiptUploadsController {
       id.toLowerCase(),
       file.buffer,
       req.user.username,
+      force === 'true' ? { force: true } : undefined,
     );
     if (!job) {
       throw new ConflictException(
@@ -141,6 +144,28 @@ export class ReceiptUploadsController {
       req.user.username,
       body,
       idempotencyKey,
+    );
+  }
+
+  @Post(':id/resolve-duplicate')
+  async resolveDuplicate(
+    @Request() req,
+    @Param('id') id: string,
+    @Body() body?: { action?: ResolveDuplicateAction },
+  ) {
+    if (!receiptId.test(id)) {
+      throw new NotFoundException('Receipt upload not found.');
+    }
+    const action = body?.action;
+    if (action !== 'keep_both' && action !== 'discard') {
+      throw new BadRequestException(
+        'Action must be either "keep_both" or "discard".',
+      );
+    }
+    return this.receipts.resolveDuplicate(
+      id.toLowerCase(),
+      req.user.username,
+      action,
     );
   }
 

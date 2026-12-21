@@ -13,6 +13,7 @@ export const ORDERED_MIGRATIONS = [
   'custom_schemas.sql',
   'inbound_email_channel.sql',
   'password_reset_tokens.sql',
+  'deduplication_guard.sql',
 ];
 
 export const ADVISORY_LOCK_KEY = 40928173;

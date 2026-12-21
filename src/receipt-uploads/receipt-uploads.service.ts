@@ -15,14 +15,20 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { createHash, randomUUID } from 'node:crypto';
 import { SupermarketUtils } from 'src/utilities/supermarket.util';
 import { DataSource } from 'typeorm';
+import { UpdateTicketDto } from '../tickets/dto/update-ticket.dto';
+import { VendorMemoryService } from '../vendor-memory/vendor-memory.service';
+import {
+  DedupGuardService,
+  type DuplicateReason,
+  type DuplicateResolution,
+  type ResolveDuplicateAction,
+} from './dedup-guard.service';
 import type { Receipt } from './receipt-normalization';
 import {
   createReceiptStorage,
   displayPreviewKey,
   pagePreviewKey,
 } from './receipt-storage';
-import { UpdateTicketDto } from '../tickets/dto/update-ticket.dto';
-import { VendorMemoryService } from '../vendor-memory/vendor-memory.service';
 
 export type ReceiptStatus = {
   id: string;
@@ -31,6 +37,11 @@ export type ReceiptStatus = {
   parse_result: Receipt | null;
   parse_error: string | null;
   ticket_id: string | null;
+  duplicate_of_upload_id?: string | null;
+  duplicate_of_ticket_id?: string | null;
+  duplicate_reason?: DuplicateReason | null;
+  duplicate_distance?: number | null;
+  duplicate_resolution?: DuplicateResolution | null;
 };
 
 export type SaveReceiptResult = {
@@ -39,6 +50,33 @@ export type SaveReceiptResult = {
   ticket_id: string;
   already_saved: boolean;
 };
+
+function formatReceiptStatus(job: ReceiptStatus): ReceiptStatus {
+  const hasDuplicateFields =
+    job.duplicate_reason !== undefined ||
+    job.duplicate_resolution !== undefined ||
+    job.duplicate_of_upload_id !== undefined ||
+    job.duplicate_of_ticket_id !== undefined ||
+    job.duplicate_distance !== undefined;
+
+  return {
+    id: job.id,
+    status: job.status,
+    ...(job.content_type ? { content_type: job.content_type } : {}),
+    parse_result: job.parse_result ?? null,
+    parse_error: job.parse_error ?? null,
+    ticket_id: job.ticket_id ?? null,
+    ...(hasDuplicateFields
+      ? {
+          duplicate_of_upload_id: job.duplicate_of_upload_id ?? null,
+          duplicate_of_ticket_id: job.duplicate_of_ticket_id ?? null,
+          duplicate_reason: job.duplicate_reason ?? null,
+          duplicate_distance: job.duplicate_distance ?? null,
+          duplicate_resolution: job.duplicate_resolution ?? null,
+        }
+      : {}),
+  };
+}
 
 function detectUploadType(body: Buffer) {
   if (body.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) {
@@ -73,12 +111,14 @@ export class ReceiptUploadsService {
   constructor(
     @InjectDataSource() private readonly database: DataSource,
     @Optional() private readonly vendorMemory?: VendorMemoryService,
+    @Optional() private readonly dedupGuard?: DedupGuardService,
   ) {}
 
   async upload(
     id: string,
     body: Buffer,
     userEmail: string,
+    options?: { force?: boolean },
   ): Promise<ReceiptStatus | null> {
     const { extension, contentType } = detectUploadType(body);
     const checksum = createHash('sha256').update(body).digest('hex');
@@ -97,7 +137,8 @@ export class ReceiptUploadsService {
         object_key: string;
       })[]
     >(
-      `SELECT id, status, content_type, parse_result, parse_error, ticket_id, checksum, bucket, object_key
+      `SELECT id, status, content_type, parse_result, parse_error, ticket_id, checksum, bucket, object_key,
+              duplicate_of_upload_id, duplicate_of_ticket_id, duplicate_reason, duplicate_distance, duplicate_resolution
        FROM receipt_uploads WHERE id = $1 AND user_email = $2`,
       [id, userEmail],
     );
@@ -105,14 +146,7 @@ export class ReceiptUploadsService {
       return null;
     }
     if (job.status !== 'uploading') {
-      return {
-        id: job.id,
-        status: job.status,
-        ...(job.content_type ? { content_type: job.content_type } : {}),
-        parse_result: job.parse_result ?? null,
-        parse_error: job.parse_error ?? null,
-        ticket_id: job.ticket_id ?? null,
-      };
+      return formatReceiptStatus(job);
     }
 
     try {
@@ -135,38 +169,142 @@ export class ReceiptUploadsService {
       );
     }
 
-    await this.database.query(
-      `UPDATE receipt_uploads SET status = 'awaiting_parser', updated_at = now()
-        WHERE id = $1 AND status = 'uploading'`,
-      [id],
-    );
+    if (this.dedupGuard) {
+      const perceptualHash = await this.dedupGuard.computePerceptualHash(
+        contentType,
+        body,
+      );
+      const duplicateMatch = options?.force
+        ? null
+        : await this.dedupGuard.checkTier1({
+            userEmail,
+            excludeUploadId: id,
+            sha256Hash: checksum,
+            perceptualHash,
+          });
+
+      if (duplicateMatch) {
+        await this.database.query(
+          `UPDATE receipt_uploads
+           SET status = 'awaiting_parser',
+               sha256_hash = $2,
+               perceptual_hash = $3,
+               duplicate_of_upload_id = $4,
+               duplicate_of_ticket_id = $5,
+               duplicate_reason = $6,
+               duplicate_distance = $7,
+               duplicate_resolution = 'pending',
+               updated_at = now()
+           WHERE id = $1 AND status = 'uploading'`,
+          [
+            id,
+            checksum,
+            perceptualHash,
+            duplicateMatch.duplicate_of_upload_id,
+            duplicateMatch.duplicate_of_ticket_id,
+            duplicateMatch.duplicate_reason,
+            duplicateMatch.duplicate_distance,
+          ],
+        );
+      } else {
+        await this.database.query(
+          `UPDATE receipt_uploads
+           SET status = 'awaiting_parser',
+               sha256_hash = $2,
+               perceptual_hash = $3,
+               updated_at = now()
+           WHERE id = $1 AND status = 'uploading'`,
+          [id, checksum, perceptualHash],
+        );
+      }
+    } else {
+      await this.database.query(
+        `UPDATE receipt_uploads SET status = 'awaiting_parser', updated_at = now()
+          WHERE id = $1 AND status = 'uploading'`,
+        [id],
+      );
+    }
     return this.status(id, userEmail);
   }
 
   async status(id: string, userEmail: string): Promise<ReceiptStatus | null> {
     const [job] = await this.database.query<ReceiptStatus[]>(
-      `SELECT id, status, content_type, parse_result, parse_error, ticket_id
+      `SELECT id, status, content_type, parse_result, parse_error, ticket_id,
+              duplicate_of_upload_id, duplicate_of_ticket_id, duplicate_reason, duplicate_distance, duplicate_resolution
        FROM receipt_uploads WHERE id = $1 AND user_email = $2`,
       [id, userEmail],
     );
     if (!job) return null;
-    return {
-      id: job.id,
-      status: job.status,
-      ...(job.content_type ? { content_type: job.content_type } : {}),
-      parse_result: job.parse_result ?? null,
-      parse_error: job.parse_error ?? null,
-      ticket_id: job.ticket_id ?? null,
-    };
+    return formatReceiptStatus(job);
   }
 
   inbox(userEmail: string) {
     return this.database.query<ReceiptStatus[]>(
-      `SELECT id, status, content_type, parse_result, parse_error, ticket_id
+      `SELECT id, status, content_type, parse_result, parse_error, ticket_id,
+              duplicate_of_upload_id, duplicate_of_ticket_id, duplicate_reason, duplicate_distance, duplicate_resolution
        FROM receipt_uploads WHERE user_email = $1 AND ticket_id IS NULL
-       AND status <> 'uploading' ORDER BY created_at DESC, id DESC`,
+       AND status <> 'uploading'
+       AND COALESCE(duplicate_resolution, '') <> 'discarded'
+       ORDER BY created_at DESC, id DESC`,
       [userEmail],
     );
+  }
+
+  async resolveDuplicate(
+    id: string,
+    userEmail: string,
+    action: ResolveDuplicateAction,
+  ): Promise<ReceiptStatus> {
+    if (action !== 'keep_both' && action !== 'discard') {
+      throw new BadRequestException(
+        'Action must be either "keep_both" or "discard".',
+      );
+    }
+
+    const [job] = await this.database.query<ReceiptStatus[]>(
+      `SELECT id, status, content_type, parse_result, parse_error, ticket_id,
+              duplicate_of_upload_id, duplicate_of_ticket_id, duplicate_reason, duplicate_distance, duplicate_resolution
+       FROM receipt_uploads WHERE id = $1 AND user_email = $2`,
+      [id, userEmail],
+    );
+    if (!job) {
+      throw new NotFoundException('Receipt upload not found.');
+    }
+
+    if (action === 'keep_both') {
+      if (job.status === 'awaiting_parser') {
+        await this.database.query(
+          `UPDATE receipt_uploads
+           SET duplicate_resolution = 'kept_both',
+               parse_available_at = now(),
+               updated_at = now()
+           WHERE id = $1 AND user_email = $2`,
+          [id, userEmail],
+        );
+      } else {
+        await this.database.query(
+          `UPDATE receipt_uploads
+           SET duplicate_resolution = 'kept_both',
+               updated_at = now()
+           WHERE id = $1 AND user_email = $2`,
+          [id, userEmail],
+        );
+      }
+    } else {
+      await this.database.query(
+        `UPDATE receipt_uploads
+         SET duplicate_resolution = 'discarded',
+             updated_at = now()
+         WHERE id = $1 AND user_email = $2`,
+        [id, userEmail],
+      );
+    }
+
+    const updated = await this.status(id, userEmail);
+    if (!updated) {
+      throw new NotFoundException('Receipt upload not found.');
+    }
+    return updated;
   }
 
   async original(id: string, userEmail: string) {
@@ -174,7 +312,10 @@ export class ReceiptUploadsService {
       { key, type: null },
     ]);
     return result
-      ? { bytes: result.bytes, type: detectUploadType(result.bytes).contentType }
+      ? {
+          bytes: result.bytes,
+          type: detectUploadType(result.bytes).contentType,
+        }
       : null;
   }
 
@@ -300,7 +441,8 @@ export class ReceiptUploadsService {
   ): Promise<SaveReceiptResult> {
     return this.database.transaction(async (manager) => {
       const [job] = await manager.query<ReceiptStatus[]>(
-        `SELECT id, status, parse_result, parse_error, ticket_id
+        `SELECT id, status, parse_result, parse_error, ticket_id,
+                duplicate_of_upload_id, duplicate_of_ticket_id, duplicate_reason, duplicate_distance, duplicate_resolution
          FROM receipt_uploads WHERE id = $1 AND user_email = $2 FOR UPDATE`,
         [id, userEmail],
       );
@@ -314,6 +456,11 @@ export class ReceiptUploadsService {
           ticket_id: job.ticket_id,
           already_saved: true,
         };
+      }
+      if (job.duplicate_resolution === 'discarded') {
+        throw new ConflictException(
+          'Discarded duplicate receipt cannot be saved.',
+        );
       }
       if (job.status !== 'saved' || !job.parse_result?.tickets?.[0]) {
         throw new ConflictException(
@@ -461,6 +608,51 @@ export class ReceiptUploadsService {
         ? SupermarketUtils.getLogo(matchedSupermarket) ?? ''
         : '';
 
+      let duplicateReason = job.duplicate_reason ?? null;
+      let duplicateOfTicketId = job.duplicate_of_ticket_id ?? null;
+      let duplicateOfUploadId = job.duplicate_of_upload_id ?? null;
+      let duplicateResolution = job.duplicate_resolution ?? null;
+
+      if (this.dedupGuard && duplicateResolution !== 'kept_both') {
+        if (!duplicateReason) {
+          const tier2Match = await this.dedupGuard.checkTier2(
+            {
+              userEmail,
+              excludeUploadId: job.id,
+              vendorName: supermarket,
+              purchaseDate,
+              totalAmount,
+              currency,
+            },
+            manager,
+          );
+          if (tier2Match) {
+            duplicateReason = tier2Match.duplicate_reason;
+            duplicateOfTicketId = tier2Match.duplicate_of_ticket_id;
+            duplicateOfUploadId = tier2Match.duplicate_of_upload_id;
+            duplicateResolution = 'pending';
+            await manager.query(
+              `UPDATE receipt_uploads
+               SET duplicate_reason = $2,
+                   duplicate_of_ticket_id = $3,
+                   duplicate_of_upload_id = COALESCE(duplicate_of_upload_id, $4),
+                   duplicate_resolution = 'pending',
+                   updated_at = now()
+               WHERE id = $1`,
+              [
+                job.id,
+                duplicateReason,
+                duplicateOfTicketId,
+                duplicateOfUploadId,
+              ],
+            );
+          }
+        }
+        if (duplicateResolution === 'pending') {
+          reviewStatus = 'needs_review';
+        }
+      }
+
       const reviewDecisions = {
         ...(overrides?.review_decisions ?? {}),
         ...(hasValidationErrors
@@ -488,6 +680,13 @@ export class ReceiptUploadsService {
           ? { custom_fields: job.parse_result.custom_fields }
           : {}),
         ...(usedSuggestedCategory ? { category_source: 'llm_suggested' } : {}),
+        ...(duplicateReason
+          ? {
+              duplicate_reason: duplicateReason,
+              duplicate_of_ticket_id: duplicateOfTicketId,
+              duplicate_resolution: duplicateResolution,
+            }
+          : {}),
         ...vendorProvenance,
         ...(overrides?.provenance ?? {}),
       };
