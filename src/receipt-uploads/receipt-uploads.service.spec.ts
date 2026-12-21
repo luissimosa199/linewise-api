@@ -529,4 +529,85 @@ describe('ReceiptUploadsService', () => {
       missingService.remove(id, 'other@example.com'),
     ).rejects.toBeInstanceOf(NotFoundException);
   });
+
+  it('applies category precedence: explicit override > vendor rule > LLM suggestion', async () => {
+    const makeJob = () => ({
+      id: '11111111-1111-4111-8111-111111111111',
+      status: 'saved',
+      parse_result: {
+        tickets: [
+          {
+            supermarket: 'Disco',
+            address: 'Av. Demo 123',
+            date: '2026-12-10 12:00:00',
+            payment_method: 'Visa Débito 1234',
+            total_amount: '100.00',
+            category: 'Groceries',
+          },
+        ],
+        items: [
+          { name: 'LECHE', quantity: '1.000', price: '100.00', total: '100.00' },
+        ],
+        adjustments: [],
+      },
+      parse_error: null,
+      ticket_id: null,
+    });
+
+    const runSave = async (vendorRuleCategory: string | null, overrideCategory?: string) => {
+      const queries: Array<{ sql: string; params: unknown[] }> = [];
+      const manager = {
+        query: jest.fn(async (sql: string, params: unknown[]) => {
+          queries.push({ sql, params });
+          if (sql.includes('SELECT id, status, parse_result')) {
+            return [makeJob()];
+          }
+          return [];
+        }),
+      };
+      const database = {
+        transaction: jest.fn((cb: (m: typeof manager) => Promise<unknown>) => cb(manager)),
+      } as unknown as DataSource;
+      const vendorMemory = {
+        applyRuleToDocument: jest.fn().mockResolvedValue(
+          vendorRuleCategory
+            ? {
+                matched: true,
+                appliedFields: ['category'],
+                supermarket: 'DISCO',
+                category: vendorRuleCategory,
+                provenancePatch: { vendor_rule_id: 'rule-1' },
+              }
+            : { matched: false, appliedFields: [], provenancePatch: {} },
+        ),
+      };
+      const service = new ReceiptUploadsService(database, vendorMemory as any);
+      await service.saveToTickets(
+        '11111111-1111-4111-8111-111111111111',
+        'demo@example.com',
+        overrideCategory ? { category: overrideCategory } : undefined,
+      );
+      const insert = queries.find((q) => q.sql.includes('INSERT INTO tickets'));
+      return {
+        category: insert?.params[10],
+        provenance: JSON.parse(String(insert?.params[15] ?? '{}')),
+      };
+    };
+
+    // 1. No vendor rule, no override -> uses LLM suggestion and tags provenance
+    const fromLlm = await runSave(null);
+    expect(fromLlm.category).toBe('Groceries');
+    expect(fromLlm.provenance.category_source).toBe('llm_suggested');
+
+    // 2. Vendor rule exists -> overrides LLM suggestion
+    const fromRule = await runSave('Office Pantry');
+    expect(fromRule.category).toBe('Office Pantry');
+    expect(fromRule.provenance.category_source).toBeUndefined();
+    expect(fromRule.provenance.vendor_rule_id).toBe('rule-1');
+
+    // 3. Explicit user override -> wins over both
+    const fromOverride = await runSave(null, 'Custom Category');
+    expect(fromOverride.category).toBe('Custom Category');
+    expect(fromOverride.provenance.category_source).toBeUndefined();
+  });
 });

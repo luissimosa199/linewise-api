@@ -446,6 +446,13 @@ export class ReceiptUploadsService {
         }
       }
 
+      const suggestedCategory = (header.category ?? '').trim();
+      let usedSuggestedCategory = false;
+      if (!category && suggestedCategory) {
+        category = suggestedCategory;
+        usedSuggestedCategory = true;
+      }
+
       const matchedSupermarket = rawSupermarket
         ? SupermarketUtils.getSupermarketFromName(rawSupermarket)
         : undefined;
@@ -480,6 +487,7 @@ export class ReceiptUploadsService {
         ...(job.parse_result.custom_fields
           ? { custom_fields: job.parse_result.custom_fields }
           : {}),
+        ...(usedSuggestedCategory ? { category_source: 'llm_suggested' } : {}),
         ...vendorProvenance,
         ...(overrides?.provenance ?? {}),
       };
