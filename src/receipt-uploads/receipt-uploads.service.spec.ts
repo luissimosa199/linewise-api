@@ -143,9 +143,11 @@ describe('ReceiptUploadsController UUID v5 and page previews', () => {
     const preview = jest
       .fn()
       .mockResolvedValue(Buffer.from([0xff, 0xd8, 0xff]));
+    const remove = jest.fn().mockResolvedValue({ deleted: true, id: v5Id });
     const controller = new ReceiptUploadsController({
       status,
       preview,
+      remove,
     } as unknown as ReceiptUploadsService);
 
     const req = { user: { username: 'owner@example.com' } };
@@ -157,6 +159,15 @@ describe('ReceiptUploadsController UUID v5 and page previews', () => {
 
     await controller.preview(req, v5Id, '3');
     expect(preview).toHaveBeenCalledWith(v5Id, 'owner@example.com', 3);
+
+    await expect(controller.remove(req, v5Id)).resolves.toEqual({
+      deleted: true,
+      id: v5Id,
+    });
+    expect(remove).toHaveBeenCalledWith(v5Id, 'owner@example.com');
+    await expect(controller.remove(req, 'not-a-uuid')).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
 
     await expect(controller.preview(req, v5Id, '0')).rejects.toBeInstanceOf(
       NotFoundException,
@@ -434,6 +445,49 @@ describe('ReceiptUploadsService', () => {
         '11111111-1111-4111-8111-111111111111',
         'demo@example.com',
       ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('removes an owned receipt upload and cleans up stored original and page previews', async () => {
+    const id = '056c577d-c1bc-5cf7-a98c-e99e094ff437';
+    const send = jest.fn().mockResolvedValue({});
+    const client = { send, destroy: jest.fn() } as unknown as ReturnType<
+      typeof storage.createReceiptStorage
+    >;
+    jest.spyOn(storage, 'createReceiptStorage').mockReturnValue(client);
+
+    const query = jest.fn().mockResolvedValueOnce([
+      {
+        id,
+        bucket: 'uploads',
+        object_key: `receipts/${id}.pdf`,
+        parse_result: { page_count: 2 },
+      },
+    ]);
+    const service = new ReceiptUploadsService({
+      query,
+    } as unknown as DataSource);
+
+    await expect(service.remove(id, 'owner@example.com')).resolves.toEqual({
+      deleted: true,
+      id,
+    });
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('DELETE FROM receipt_uploads'),
+      [id, 'owner@example.com'],
+    );
+    expect(send.mock.calls.map((call) => call[0].input.Key)).toEqual([
+      `receipts/${id}.pdf`,
+      `receipts/${id}.pdf.processed.jpg`,
+      `receipts/${id}.pdf.page-2.jpg`,
+    ]);
+    expect(client.destroy).toHaveBeenCalledTimes(1);
+
+    const missingService = new ReceiptUploadsService({
+      query: jest.fn().mockResolvedValue([]),
+    } as unknown as DataSource);
+    await expect(
+      missingService.remove(id, 'other@example.com'),
     ).rejects.toBeInstanceOf(NotFoundException);
   });
 });
