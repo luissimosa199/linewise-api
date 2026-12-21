@@ -292,10 +292,6 @@ describe('InboundEmailService', () => {
 
     const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
     const pdfBytes = Buffer.from('%PDF-1.4 mock');
-    const rasterizeMock = jest.fn(async () => [
-      { pageNumber: 1, buffer: jpegBytes },
-      { pageNumber: 2, buffer: jpegBytes },
-    ]);
 
     const adapter: ResendInboundAdapter = {
       verifyWebhook: jest.fn(() => event),
@@ -309,7 +305,6 @@ describe('InboundEmailService', () => {
       db as any,
       { upload: uploadMock } as any,
       adapter,
-      rasterizeMock,
     );
 
     const cfg = await service.getOrCreateConfig('owner@company.com');
@@ -325,15 +320,15 @@ describe('InboundEmailService', () => {
     });
 
     expect(first.status).toBe('queued');
-    expect(first.receipt_upload_ids).toHaveLength(3);
-    expect(uploadMock).toHaveBeenCalledTimes(3);
-    expect(rasterizeMock).toHaveBeenCalledTimes(1);
+    expect(first.receipt_upload_ids).toHaveLength(2);
+    expect(uploadMock).toHaveBeenCalledTimes(2);
+    expect(uploadMock.mock.calls[1][1]).toEqual(pdfBytes);
 
     const logs = await service.listLogs('owner@company.com');
     expect(logs).toHaveLength(1);
     expect(logs[0].sub_address_tag).toBe('utilities');
     expect(logs[0].attachment_count).toBe(2);
-    expect(logs[0].receipt_upload_ids).toHaveLength(3);
+    expect(logs[0].receipt_upload_ids).toHaveLength(2);
 
     // Tenant isolation: another user sees zero logs
     expect(await service.listLogs('other@company.com')).toEqual([]);
@@ -345,7 +340,7 @@ describe('InboundEmailService', () => {
       signature: 'v1,ok',
     });
     expect(second.status).toBe('duplicate_ignored');
-    expect(uploadMock).toHaveBeenCalledTimes(3);
+    expect(uploadMock).toHaveBeenCalledTimes(2);
   });
 
   it('logs rejected_allowlist and no_attachments without invoking extraction', async () => {

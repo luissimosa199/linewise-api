@@ -10,13 +10,18 @@ import {
   InferenceTerminalError,
   type InferenceRuntimeConfig,
 } from './inference-provider';
-import { extractReceipt } from './receipt-extractor';
-import { createReceiptStorage, storePreview } from './receipt-storage';
-import { prepareReceiptJpeg } from './document-image';
+import { extractPdfReceipt, extractReceipt } from './receipt-extractor';
+import {
+  createReceiptStorage,
+  storePagePreviews,
+  storePreview,
+} from './receipt-storage';
+import { extractPdfDocument, prepareReceiptJpeg } from './document-image';
 import { resolveCustomSchemaFromDb } from '../schemas/schemas.service';
 
 const maxAttempts = 8;
-const maxUpload = 8 * 1024 * 1024;
+const maxUpload = 15 * 1024 * 1024;
+const maxPdfPages = 20;
 
 type Job = {
   id: string;
@@ -78,7 +83,7 @@ async function downloadReceipt(
     if (length > maxUpload) {
       throw new InferenceTerminalError(
         413,
-        'The stored receipt exceeds 8 MiB.',
+        'The stored receipt exceeds 15 MiB.',
       );
     }
     chunks.push(Buffer.from(chunk));
@@ -103,26 +108,43 @@ async function processOne(
     | { error: string; terminal: boolean; retryAfterSec?: number };
   try {
     const body = await downloadReceipt(job, storage);
-    const jpeg = await prepareReceiptJpeg(job.content_type, body);
     const customSchema = job.user_email
       ? await resolveCustomSchemaFromDb(database, job.user_email).catch(
           () => null,
         )
       : null;
-    const extracted = await extractReceipt(inference.provider, {
-      mediaType: 'image/jpeg',
-      body: jpeg,
-      skipPrepare: true,
-      ocrModel: inference.ocrModel,
-      structuringModel: inference.structuringModel,
-      mode: inference.mode,
-      customSchema,
-    });
-    // A preview outage must not discard a successful extraction or rerun OCR.
-    await storePreview(storage, job, jpeg).catch(() => {
-      console.warn('Could not store the processed receipt preview.');
-    });
-    outcome = { result: extracted.receipt };
+
+    if (job.content_type === 'application/pdf') {
+      const pdf = await extractPdfDocument(body, maxPdfPages);
+      const extracted = await extractPdfReceipt(inference.provider, {
+        pdf,
+        ocrModel: inference.ocrModel,
+        structuringModel: inference.structuringModel,
+        mode: inference.mode,
+        customSchema,
+      });
+      // A preview outage must not discard a successful extraction or rerun inference.
+      await storePagePreviews(storage, job, pdf.pages);
+      outcome = { result: extracted.receipt };
+    } else {
+      const jpeg = await prepareReceiptJpeg(job.content_type, body);
+      const extracted = await extractReceipt(inference.provider, {
+        mediaType: 'image/jpeg',
+        body: jpeg,
+        skipPrepare: true,
+        ocrModel: inference.ocrModel,
+        structuringModel: inference.structuringModel,
+        mode: inference.mode,
+        customSchema,
+      });
+      extracted.receipt.page_count = 1;
+      extracted.receipt.source_content_type = job.content_type;
+      // A preview outage must not discard a successful extraction or rerun OCR.
+      await storePreview(storage, job, jpeg).catch(() => {
+        console.warn('Could not store the processed receipt preview.');
+      });
+      outcome = { result: extracted.receipt };
+    }
   } catch (error) {
     if (error instanceof InferenceAuthorizationError) {
       await database.query(

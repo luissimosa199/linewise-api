@@ -1,5 +1,9 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import type { DataSource } from 'typeorm';
+import {
+  receiptId,
+  ReceiptUploadsController,
+} from './receipt-uploads.controller';
 import { ReceiptUploadsService } from './receipt-uploads.service';
 import * as storage from './receipt-storage';
 
@@ -84,9 +88,146 @@ describe('processed receipt previews', () => {
     expect(send.mock.calls[3][0].input.Key).toBe(job.object_key);
     expect(client.destroy).toHaveBeenCalledTimes(3);
   });
+
+  it('stores and reads numbered page previews for multi-page PDFs', async () => {
+    const job = { bucket: 'private', object_key: 'receipts/id.pdf' };
+    const page1 = Buffer.from([0xff, 0xd8, 0xff, 0x01]);
+    const page2 = Buffer.from([0xff, 0xd8, 0xff, 0x02]);
+    const send = jest
+      .fn()
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({
+        Body: { transformToByteArray: async () => page2 },
+      });
+    const client = { send, destroy: jest.fn() } as unknown as ReturnType<
+      typeof storage.createReceiptStorage
+    >;
+    jest.spyOn(storage, 'createReceiptStorage').mockReturnValue(client);
+    const query = jest.fn().mockResolvedValue([job]);
+    const service = new ReceiptUploadsService({
+      query,
+    } as unknown as DataSource);
+
+    await storage.storePagePreviews(client, job, [
+      { pageNumber: 1, jpeg: page1 },
+      { pageNumber: 2, jpeg: page2 },
+    ]);
+    expect(send.mock.calls[0][0].input.Key).toBe(
+      'receipts/id.pdf.processed.jpg',
+    );
+    expect(send.mock.calls[1][0].input.Key).toBe('receipts/id.pdf.page-2.jpg');
+
+    await expect(
+      service.preview('id', 'owner@example.com', 2),
+    ).resolves.toEqual(page2);
+    expect(send.mock.calls[2][0].input.Key).toBe('receipts/id.pdf.page-2.jpg');
+  });
+});
+
+describe('ReceiptUploadsController UUID v5 and page previews', () => {
+  it('accepts both UUID v4 and deterministic UUID v5 upload IDs', async () => {
+    const v4Id = '11111111-1111-4111-8111-111111111111';
+    const v5Id = '056c577d-c1bc-5cf7-a98c-e99e094ff437';
+    expect(receiptId.test(v4Id)).toBe(true);
+    expect(receiptId.test(v5Id)).toBe(true);
+    expect(receiptId.test('not-a-uuid')).toBe(false);
+
+    const status = jest.fn().mockResolvedValue({
+      id: v5Id,
+      status: 'saved',
+      parse_result: null,
+      parse_error: null,
+      ticket_id: null,
+    });
+    const preview = jest
+      .fn()
+      .mockResolvedValue(Buffer.from([0xff, 0xd8, 0xff]));
+    const controller = new ReceiptUploadsController({
+      status,
+      preview,
+    } as unknown as ReceiptUploadsService);
+
+    const req = { user: { username: 'owner@example.com' } };
+    await expect(controller.status(req, v5Id)).resolves.toMatchObject({
+      id: v5Id,
+      status: 'saved',
+    });
+    expect(status).toHaveBeenCalledWith(v5Id, 'owner@example.com');
+
+    await controller.preview(req, v5Id, '3');
+    expect(preview).toHaveBeenCalledWith(v5Id, 'owner@example.com', 3);
+
+    await expect(controller.preview(req, v5Id, '0')).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    await expect(controller.preview(req, v5Id, 'abc')).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+  });
 });
 
 describe('ReceiptUploadsService', () => {
+  it('accepts PDF uploads and stores them as application/pdf', async () => {
+    const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
+    const id = '056c577d-c1bc-5cf7-a98c-e99e094ff437';
+    const send = jest.fn().mockResolvedValue({});
+    const client = { send, destroy: jest.fn() } as unknown as ReturnType<
+      typeof storage.createReceiptStorage
+    >;
+    jest.spyOn(storage, 'createReceiptStorage').mockReturnValue(client);
+
+    let insertedChecksum = '';
+    const query = jest.fn(async (sql: string, params: unknown[]) => {
+      if (sql.includes('INSERT INTO receipt_uploads')) {
+        insertedChecksum = String(params[4]);
+        return [];
+      }
+      if (sql.includes('checksum, bucket, object_key')) {
+        return [
+          {
+            id,
+            status: 'uploading',
+            content_type: 'application/pdf',
+            parse_result: null,
+            parse_error: null,
+            ticket_id: null,
+            checksum: insertedChecksum,
+            bucket: 'uploads',
+            object_key: `receipts/${id}.pdf`,
+          },
+        ];
+      }
+      if (sql.includes("SET status = 'awaiting_parser'")) {
+        return [];
+      }
+      return [
+        {
+          id,
+          status: 'awaiting_parser',
+          content_type: 'application/pdf',
+          parse_result: null,
+          parse_error: null,
+          ticket_id: null,
+        },
+      ];
+    });
+    const service = new ReceiptUploadsService({
+      query,
+    } as unknown as DataSource);
+
+    const created = await service.upload(id, pdfBytes, 'owner@example.com');
+    expect(created).toMatchObject({
+      id,
+      status: 'awaiting_parser',
+      content_type: 'application/pdf',
+    });
+    expect(send.mock.calls[0][0].input).toMatchObject({
+      Key: `receipts/${id}.pdf`,
+      ContentType: 'application/pdf',
+    });
+  });
+
   it("does not reuse another user's upload id", async () => {
     const query = jest.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([]);
     const service = new ReceiptUploadsService({

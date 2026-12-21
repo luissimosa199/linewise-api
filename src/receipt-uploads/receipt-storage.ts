@@ -5,10 +5,17 @@ export function previewKey(originalKey: string) {
   return originalKey + '.processed.jpg';
 }
 
+export function pagePreviewKey(originalKey: string, pageNumber = 1) {
+  return pageNumber <= 1
+    ? previewKey(originalKey)
+    : `${originalKey}.page-${pageNumber}.jpg`;
+}
+
 export async function storePreview(
   storage: S3Client,
   job: { bucket: string; object_key: string },
   jpeg: Buffer,
+  pageNumber = 1,
 ) {
   // Keep the response below the web proxy's payload limit.
   const body =
@@ -21,13 +28,27 @@ export async function storePreview(
   await storage.send(
     new PutObjectCommand({
       Bucket: job.bucket,
-      Key: previewKey(job.object_key),
+      Key: pagePreviewKey(job.object_key, pageNumber),
       ContentType: 'image/jpeg',
       CacheControl: 'private, no-store',
       Body: body,
     }),
     { abortSignal: AbortSignal.timeout(30000) },
   );
+}
+
+export async function storePagePreviews(
+  storage: S3Client,
+  job: { bucket: string; object_key: string },
+  pages: Array<{ pageNumber: number; jpeg: Buffer }>,
+) {
+  for (const page of pages) {
+    await storePreview(storage, job, page.jpeg, page.pageNumber).catch(() => {
+      console.warn(
+        `Could not store processed preview for page ${page.pageNumber}.`,
+      );
+    });
+  }
 }
 
 export function createReceiptStorage() {
