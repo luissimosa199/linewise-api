@@ -6,6 +6,7 @@ jest.mock('typeorm', () => ({
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import {
+  BadRequestException,
   HttpStatus,
   InternalServerErrorException,
   NotFoundException,
@@ -233,7 +234,7 @@ describe('TicketsService', () => {
     );
   });
 
-  it('should filter, sort with id tie-breaker, clamp limit, and return summary', async () => {
+  it('should filter, sort with id tie-breaker, clamp limit, and return source-scoped summary with by_source', async () => {
     const user = 'owner@example.com';
     const mockTicket = {
       id: '11111111-1111-4111-8111-111111111111',
@@ -255,6 +256,14 @@ describe('TicketsService', () => {
           verified_count: 25,
           touchless_count: 20,
           synced_this_month: 8,
+          photo_total: 40,
+          photo_needs_review_count: 15,
+          photo_verified_count: 25,
+          photo_touchless_count: 20,
+          ticket_total: 99,
+          ticket_needs_review_count: 99,
+          ticket_verified_count: 0,
+          ticket_touchless_count: 0,
         },
       ])
       .mockResolvedValueOnce([{ currency: 'ARS' }, { currency: 'USD' }]);
@@ -277,6 +286,13 @@ describe('TicketsService', () => {
     expect(selectSql).toContain('t.supermarket ILIKE');
     expect(selectParams).toEqual([user, 'USD', '%disco%', 100, 100]);
 
+    const [summarySql] = mockDataSource.query.mock.calls[2];
+    expect(summarySql).toContain('photo_total');
+    expect(summarySql).toContain('ticket_total');
+    expect(summarySql).toContain(
+      "FILTER (WHERE (receipt_upload_id IS NOT NULL OR og_ticket_url LIKE 'receipt-upload:%'))::int AS total_all",
+    );
+
     expect(result).toMatchObject({
       total: 15,
       page: 2,
@@ -289,8 +305,56 @@ describe('TicketsService', () => {
         touchless_count: 20,
         synced_this_month: 8,
         currencies: ['ARS', 'USD'],
+        by_source: {
+          photo: {
+            total: 40,
+            needs_review_count: 15,
+            verified_count: 25,
+            touchless_count: 20,
+          },
+          ticket: {
+            total: 99,
+            needs_review_count: 99,
+            verified_count: 0,
+            touchless_count: 0,
+          },
+        },
       },
     });
+  });
+
+  it('should bulk-review tickets by source or ids and reject invalid payloads', async () => {
+    const user = 'owner@example.com';
+
+    await expect(
+      service.bulkReview(user, { review_status: 'invalid', source: 'ticket' }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.bulkReview(user, { review_status: 'verified' }),
+    ).rejects.toThrow(BadRequestException);
+
+    mockManager.query.mockResolvedValueOnce([{ id: 't1' }, { id: 't2' }]);
+    const bySource = await service.bulkReview(user, {
+      review_status: 'verified',
+      source: 'ticket',
+    });
+    expect(bySource).toEqual({ updated: 2 });
+    const [sql1, params1] = mockManager.query.mock.calls[0];
+    expect(sql1).toContain('UPDATE tickets');
+    expect(sql1).toContain('receipt_upload_id IS NULL');
+    expect(params1[0]).toBe(user);
+    expect(params1[1]).toBe('verified');
+
+    mockManager.query.mockResolvedValueOnce([{ id: 't3' }]);
+    const byIds = await service.bulkReview(user, {
+      review_status: 'needs_review',
+      ids: ['11111111-1111-4111-8111-111111111111'],
+    });
+    expect(byIds).toEqual({ updated: 1 });
+    const [sql2, params2] = mockManager.query.mock.calls[1];
+    expect(sql2).toContain('id = ANY($4::uuid[])');
+    expect(params2[3]).toEqual(['11111111-1111-4111-8111-111111111111']);
   });
 
   it('should return status 204 when no tickets are found', async () => {

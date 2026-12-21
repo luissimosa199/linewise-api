@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   HttpStatus,
   Injectable,
   InternalServerErrorException,
@@ -14,12 +15,24 @@ import { VendorMemoryService } from '../vendor-memory/vendor-memory.service';
 
 const UUID_FROM_URL = /^receipt-upload:([0-9a-f-]+)$/i;
 
+const PHOTO_SOURCE_SQL = `(receipt_upload_id IS NOT NULL OR og_ticket_url LIKE 'receipt-upload:%')`;
+const TICKET_SOURCE_SQL = `(receipt_upload_id IS NULL AND (og_ticket_url IS NULL OR og_ticket_url NOT LIKE 'receipt-upload:%'))`;
+const PHOTO_SOURCE_ALIASED_SQL = `(t.receipt_upload_id IS NOT NULL OR t.og_ticket_url LIKE 'receipt-upload:%')`;
+const TICKET_SOURCE_ALIASED_SQL = `(t.receipt_upload_id IS NULL AND (t.og_ticket_url IS NULL OR t.og_ticket_url NOT LIKE 'receipt-upload:%'))`;
+
 export type TicketListOptions = {
   q?: string;
   status?: string;
   source?: string;
   currency?: string;
   sort?: string;
+};
+
+export type TicketsSourceSummary = {
+  total: number;
+  needs_review_count: number;
+  verified_count: number;
+  touchless_count: number;
 };
 
 export type TicketsSummary = {
@@ -29,6 +42,16 @@ export type TicketsSummary = {
   touchless_count: number;
   synced_this_month: number;
   currencies: string[];
+  by_source?: {
+    photo: TicketsSourceSummary;
+    ticket: TicketsSourceSummary;
+  };
+};
+
+export type BulkReviewDto = {
+  review_status?: string;
+  source?: string;
+  ids?: string[];
 };
 
 const SORT_ORDER_SQL: Record<string, string> = {
@@ -149,13 +172,9 @@ export class TicketsService {
       }
 
       if (source === 'photo') {
-        conditions.push(
-          `(t.receipt_upload_id IS NOT NULL OR t.og_ticket_url LIKE 'receipt-upload:%')`,
-        );
+        conditions.push(PHOTO_SOURCE_ALIASED_SQL);
       } else if (source === 'ticket') {
-        conditions.push(
-          `(t.receipt_upload_id IS NULL AND (t.og_ticket_url IS NULL OR t.og_ticket_url NOT LIKE 'receipt-upload:%'))`,
-        );
+        conditions.push(TICKET_SOURCE_ALIASED_SQL);
       }
 
       if (currency) {
@@ -194,7 +213,7 @@ export class TicketsService {
           `SELECT COUNT(*)::int AS total FROM tickets t WHERE ${whereSql}`,
           countParams,
         ),
-        this.getSummary(username),
+        this.getSummary(username, source),
       ]);
 
       const totalCount = Number(countRows?.[0]?.total ?? 0);
@@ -215,8 +234,17 @@ export class TicketsService {
     }
   }
 
-  private async getSummary(username: string): Promise<TicketsSummary | null> {
+  private async getSummary(
+    username: string,
+    source?: string,
+  ): Promise<TicketsSummary | null> {
     if (!this.dataSource) return null;
+    const scopeFilter =
+      source === 'photo'
+        ? PHOTO_SOURCE_SQL
+        : source === 'ticket'
+        ? TICKET_SOURCE_SQL
+        : 'TRUE';
     try {
       const [aggRows, currencyRows] = await Promise.all([
         this.dataSource.query<
@@ -226,19 +254,45 @@ export class TicketsService {
             verified_count: string | number;
             touchless_count: string | number;
             synced_this_month: string | number;
+            photo_total?: string | number;
+            photo_needs_review_count?: string | number;
+            photo_verified_count?: string | number;
+            photo_touchless_count?: string | number;
+            ticket_total?: string | number;
+            ticket_needs_review_count?: string | number;
+            ticket_verified_count?: string | number;
+            ticket_touchless_count?: string | number;
           }>
         >(
           `SELECT
-             COUNT(*)::int AS total_all,
-             COUNT(*) FILTER (WHERE review_status = 'needs_review')::int AS needs_review_count,
-             COUNT(*) FILTER (WHERE review_status = 'verified')::int AS verified_count,
+             COUNT(*) FILTER (WHERE ${scopeFilter})::int AS total_all,
+             COUNT(*) FILTER (WHERE ${scopeFilter} AND review_status = 'needs_review')::int AS needs_review_count,
+             COUNT(*) FILTER (WHERE ${scopeFilter} AND review_status = 'verified')::int AS verified_count,
              COUNT(*) FILTER (
-               WHERE review_status = 'verified'
+               WHERE ${scopeFilter}
+                 AND review_status = 'verified'
                  AND COALESCE(review_decisions->>'reviewed_by', '') = ''
              )::int AS touchless_count,
              COUNT(*) FILTER (
-               WHERE date_trunc('month', created_at) = date_trunc('month', NOW())
-             )::int AS synced_this_month
+               WHERE ${scopeFilter}
+                 AND date_trunc('month', created_at) = date_trunc('month', NOW())
+             )::int AS synced_this_month,
+             COUNT(*) FILTER (WHERE ${PHOTO_SOURCE_SQL})::int AS photo_total,
+             COUNT(*) FILTER (WHERE ${PHOTO_SOURCE_SQL} AND review_status = 'needs_review')::int AS photo_needs_review_count,
+             COUNT(*) FILTER (WHERE ${PHOTO_SOURCE_SQL} AND review_status = 'verified')::int AS photo_verified_count,
+             COUNT(*) FILTER (
+               WHERE ${PHOTO_SOURCE_SQL}
+                 AND review_status = 'verified'
+                 AND COALESCE(review_decisions->>'reviewed_by', '') = ''
+             )::int AS photo_touchless_count,
+             COUNT(*) FILTER (WHERE ${TICKET_SOURCE_SQL})::int AS ticket_total,
+             COUNT(*) FILTER (WHERE ${TICKET_SOURCE_SQL} AND review_status = 'needs_review')::int AS ticket_needs_review_count,
+             COUNT(*) FILTER (WHERE ${TICKET_SOURCE_SQL} AND review_status = 'verified')::int AS ticket_verified_count,
+             COUNT(*) FILTER (
+               WHERE ${TICKET_SOURCE_SQL}
+                 AND review_status = 'verified'
+                 AND COALESCE(review_decisions->>'reviewed_by', '') = ''
+             )::int AS ticket_touchless_count
            FROM tickets
            WHERE user_email = $1`,
           [username],
@@ -262,10 +316,89 @@ export class TicketsService {
         currencies: (currencyRows ?? [])
           .map((row) => row.currency)
           .filter(Boolean),
+        by_source: {
+          photo: {
+            total: Number(agg.photo_total ?? 0),
+            needs_review_count: Number(agg.photo_needs_review_count ?? 0),
+            verified_count: Number(agg.photo_verified_count ?? 0),
+            touchless_count: Number(agg.photo_touchless_count ?? 0),
+          },
+          ticket: {
+            total: Number(agg.ticket_total ?? 0),
+            needs_review_count: Number(agg.ticket_needs_review_count ?? 0),
+            verified_count: Number(agg.ticket_verified_count ?? 0),
+            touchless_count: Number(agg.ticket_touchless_count ?? 0),
+          },
+        },
       };
     } catch {
       return null;
     }
+  }
+
+  async bulkReview(
+    user_email: string,
+    dto: BulkReviewDto,
+  ): Promise<{ updated: number }> {
+    const reviewStatus = dto?.review_status?.trim().toLowerCase();
+    if (reviewStatus !== 'verified' && reviewStatus !== 'needs_review') {
+      throw new BadRequestException(
+        'review_status must be "verified" or "needs_review".',
+      );
+    }
+
+    const source = dto?.source?.trim().toLowerCase() || '';
+    if (source && source !== 'photo' && source !== 'ticket') {
+      throw new BadRequestException('source must be "photo" or "ticket".');
+    }
+
+    const ids = Array.isArray(dto?.ids)
+      ? dto.ids
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => id.trim())
+          .filter(Boolean)
+      : [];
+
+    if (!source && ids.length === 0) {
+      throw new BadRequestException(
+        'Provide at least one of source ("photo" | "ticket") or non-empty ids.',
+      );
+    }
+
+    const reviewDecisionPatch = JSON.stringify({
+      reviewed_at: new Date().toISOString(),
+      reviewed_by: user_email,
+      bulk: true,
+    });
+
+    const conditions = ['user_email = $1'];
+    const params: unknown[] = [user_email, reviewStatus, reviewDecisionPatch];
+
+    if (source === 'photo') {
+      conditions.push(PHOTO_SOURCE_SQL);
+    } else if (source === 'ticket') {
+      conditions.push(TICKET_SOURCE_SQL);
+    }
+
+    if (ids.length > 0) {
+      params.push(ids);
+      conditions.push(`id = ANY($${params.length}::uuid[])`);
+    }
+
+    const updatedRows = await this.dataSource.transaction((manager) =>
+      manager.query<Array<{ id: string }>>(
+        `UPDATE tickets
+         SET review_status = $2,
+             review_decisions = COALESCE(review_decisions, '{}'::jsonb) || $3::jsonb,
+             revision = revision + 1,
+             updated_at = now()
+         WHERE ${conditions.join(' AND ')}
+         RETURNING id`,
+        params,
+      ),
+    );
+
+    return { updated: Array.isArray(updatedRows) ? updatedRows.length : 0 };
   }
 
   async findOne(id: string, user_email: string) {

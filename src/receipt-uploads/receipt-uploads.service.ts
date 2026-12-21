@@ -164,7 +164,7 @@ export class ReceiptUploadsService {
     return this.database.query<ReceiptStatus[]>(
       `SELECT id, status, content_type, parse_result, parse_error, ticket_id
        FROM receipt_uploads WHERE user_email = $1 AND ticket_id IS NULL
-       AND status <> 'uploading' ORDER BY created_at DESC, id DESC LIMIT 100`,
+       AND status <> 'uploading' ORDER BY created_at DESC, id DESC`,
       [userEmail],
     );
   }
