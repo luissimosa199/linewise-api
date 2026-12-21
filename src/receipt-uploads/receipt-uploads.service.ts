@@ -12,13 +12,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { SupermarketUtils } from 'src/utilities/supermarket.util';
 import { DataSource } from 'typeorm';
 import type { Receipt } from './receipt-normalization';
-import { createReceiptStorage, previewKey } from './receipt-storage';
+import { createReceiptStorage, pagePreviewKey } from './receipt-storage';
 import { UpdateTicketDto } from '../tickets/dto/update-ticket.dto';
 import { VendorMemoryService } from '../vendor-memory/vendor-memory.service';
 
 export type ReceiptStatus = {
   id: string;
   status: string;
+  content_type?: string;
   parse_result: Receipt | null;
   parse_error: string | null;
   ticket_id: string | null;
@@ -31,7 +32,7 @@ export type SaveReceiptResult = {
   already_saved: boolean;
 };
 
-function imageType(body: Buffer) {
+function detectUploadType(body: Buffer) {
   if (body.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) {
     return { extension: 'jpg', contentType: 'image/jpeg' };
   }
@@ -44,7 +45,10 @@ function imageType(body: Buffer) {
   ) {
     return { extension: 'webp', contentType: 'image/webp' };
   }
-  throw new BadRequestException('Use a JPEG, PNG, or WebP photo.');
+  if (body.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return { extension: 'pdf', contentType: 'application/pdf' };
+  }
+  throw new BadRequestException('Use a JPEG, PNG, WebP, or PDF file.');
 }
 
 function toNumber(
@@ -68,7 +72,7 @@ export class ReceiptUploadsService {
     body: Buffer,
     userEmail: string,
   ): Promise<ReceiptStatus | null> {
-    const { extension, contentType } = imageType(body);
+    const { extension, contentType } = detectUploadType(body);
     const checksum = createHash('sha256').update(body).digest('hex');
     const objectKey = 'receipts/' + id + '.' + extension;
     const bucket = process.env.RECEIPT_BUCKET || 'uploads';
@@ -85,7 +89,7 @@ export class ReceiptUploadsService {
         object_key: string;
       })[]
     >(
-      `SELECT id, status, parse_result, parse_error, ticket_id, checksum, bucket, object_key
+      `SELECT id, status, content_type, parse_result, parse_error, ticket_id, checksum, bucket, object_key
        FROM receipt_uploads WHERE id = $1 AND user_email = $2`,
       [id, userEmail],
     );
@@ -96,6 +100,7 @@ export class ReceiptUploadsService {
       return {
         id: job.id,
         status: job.status,
+        ...(job.content_type ? { content_type: job.content_type } : {}),
         parse_result: job.parse_result ?? null,
         parse_error: job.parse_error ?? null,
         ticket_id: job.ticket_id ?? null,
@@ -132,7 +137,7 @@ export class ReceiptUploadsService {
 
   async status(id: string, userEmail: string): Promise<ReceiptStatus | null> {
     const [job] = await this.database.query<ReceiptStatus[]>(
-      `SELECT id, status, parse_result, parse_error, ticket_id
+      `SELECT id, status, content_type, parse_result, parse_error, ticket_id
        FROM receipt_uploads WHERE id = $1 AND user_email = $2`,
       [id, userEmail],
     );
@@ -140,6 +145,7 @@ export class ReceiptUploadsService {
     return {
       id: job.id,
       status: job.status,
+      ...(job.content_type ? { content_type: job.content_type } : {}),
       parse_result: job.parse_result ?? null,
       parse_error: job.parse_error ?? null,
       ticket_id: job.ticket_id ?? null,
@@ -148,7 +154,7 @@ export class ReceiptUploadsService {
 
   inbox(userEmail: string) {
     return this.database.query<ReceiptStatus[]>(
-      `SELECT id, status, parse_result, parse_error, ticket_id
+      `SELECT id, status, content_type, parse_result, parse_error, ticket_id
        FROM receipt_uploads WHERE user_email = $1 AND ticket_id IS NULL
        AND status <> 'uploading' ORDER BY created_at DESC, id DESC LIMIT 100`,
       [userEmail],
@@ -156,18 +162,21 @@ export class ReceiptUploadsService {
   }
 
   async original(id: string, userEmail: string) {
-    const bytes = await this.readImage(id, userEmail, false);
-    return bytes ? { bytes, type: imageType(bytes).contentType } : null;
+    const bytes = await this.readObject(id, userEmail, (key) => key);
+    return bytes ? { bytes, type: detectUploadType(bytes).contentType } : null;
   }
 
-  preview(id: string, userEmail: string) {
-    return this.readImage(id, userEmail, true);
+  preview(id: string, userEmail: string, page = 1) {
+    const safePage = Number.isInteger(page) && page >= 1 ? page : 1;
+    return this.readObject(id, userEmail, (key) =>
+      pagePreviewKey(key, safePage),
+    );
   }
 
-  private async readImage(
+  private async readObject(
     id: string,
     userEmail: string,
-    processed: boolean,
+    resolveKey: (objectKey: string) => string,
   ): Promise<Buffer | null> {
     const [job] = await this.database.query<
       { bucket: string; object_key: string }[]
@@ -182,7 +191,7 @@ export class ReceiptUploadsService {
       const { Body } = await client.send(
         new GetObjectCommand({
           Bucket: job.bucket,
-          Key: processed ? previewKey(job.object_key) : job.object_key,
+          Key: resolveKey(job.object_key),
         }),
         { abortSignal: AbortSignal.timeout(15000) },
       );
@@ -372,6 +381,12 @@ export class ReceiptUploadsService {
       const provenance = {
         source: 'receipt_upload',
         upload_id: job.id,
+        ...(job.parse_result.page_count
+          ? { page_count: job.parse_result.page_count }
+          : {}),
+        ...(job.parse_result.source_content_type
+          ? { source_content_type: job.parse_result.source_content_type }
+          : {}),
         ...(job.parse_result.schema_id
           ? {
               schema_id: job.parse_result.schema_id,

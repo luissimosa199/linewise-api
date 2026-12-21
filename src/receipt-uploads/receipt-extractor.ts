@@ -1,11 +1,17 @@
-import { prepareImage } from './document-image';
+import {
+  extractPdfDocument,
+  prepareImage,
+  type ExtractedPdfDocument,
+} from './document-image';
 import type {
   ChatCompletionUsage,
   InferenceProvider,
 } from './inference-provider';
 import {
+  buildMultiPageReceiptPrompt,
   buildReceiptFormat,
   buildReceiptPrompt,
+  mergePageReceipts,
   normalizeReceipt,
   receiptOcrPrompt,
   type Receipt,
@@ -61,9 +67,34 @@ function parseStructuredJson(raw: string): unknown {
   return JSON.parse(unfenced);
 }
 
-function finalizeExtraction(
-  rawOutput: unknown,
-  transcript: string,
+export type ExtractPdfReceiptInput = {
+  pdf: ExtractedPdfDocument;
+  ocrModel: string;
+  structuringModel?: string;
+  mode?: ExtractionMode;
+  customSchema?: ActiveCustomSchema | null;
+};
+
+const singleShotMaxPages = 2;
+const singleShotMaxChars = 2500;
+
+function zeroUsage(): ChatCompletionUsage {
+  return { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+}
+
+function addUsage(
+  a: ChatCompletionUsage,
+  b: ChatCompletionUsage,
+): ChatCompletionUsage {
+  return {
+    promptTokens: a.promptTokens + b.promptTokens,
+    completionTokens: a.completionTokens + b.completionTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+  };
+}
+
+function finalizeNormalizedReceipt(
+  receipt: Receipt,
   customSchema?: ActiveCustomSchema | null,
 ): {
   receipt: Receipt;
@@ -71,7 +102,6 @@ function finalizeExtraction(
   validationErrors: SchemaValidationError[];
   reviewStatus: 'verified' | 'needs_review';
 } {
-  const receipt = normalizeReceipt(rawOutput, transcript);
   const canonical = receiptToCanonicalDocument(receipt, {
     customFields: receipt.custom_fields,
   });
@@ -115,10 +145,348 @@ function finalizeExtraction(
   return { receipt, canonical, validationErrors, reviewStatus };
 }
 
+function finalizeExtraction(
+  rawOutput: unknown,
+  transcript: string,
+  customSchema?: ActiveCustomSchema | null,
+): {
+  receipt: Receipt;
+  canonical: CanonicalDocument;
+  validationErrors: SchemaValidationError[];
+  reviewStatus: 'verified' | 'needs_review';
+} {
+  const receipt = normalizeReceipt(rawOutput, transcript);
+  return finalizeNormalizedReceipt(receipt, customSchema);
+}
+
+export async function extractPdfReceipt(
+  provider: InferenceProvider,
+  input: ExtractPdfReceiptInput,
+): Promise<ReceiptExtractionResult> {
+  const mode: ExtractionMode = input.mode ?? 'two-pass';
+  const structuringModel = input.structuringModel ?? input.ocrModel;
+  const schemaFormat = buildReceiptFormat(input.customSchema?.json_schema);
+  const { pdf } = input;
+  const titlePrefix = pdf.title ? `Document title: ${pdf.title}\n\n` : '';
+  const ocrPrompt = input.ocrModel.startsWith('glm-ocr')
+    ? 'Text Recognition:'
+    : receiptOcrPrompt;
+
+  // Single-page PDF fast path.
+  if (pdf.pages.length === 1) {
+    const [onlyPage] = pdf.pages;
+    if (!onlyPage.hasNativeText) {
+      const result = await extractReceipt(provider, {
+        mediaType: 'image/jpeg',
+        body: onlyPage.jpeg,
+        skipPrepare: true,
+        ocrModel: input.ocrModel,
+        structuringModel: input.structuringModel,
+        mode,
+        customSchema: input.customSchema,
+      });
+      result.receipt.page_count = pdf.processedPages;
+      result.receipt.source_content_type = 'application/pdf';
+      return result;
+    }
+
+    const systemPrompt = buildReceiptPrompt(input.customSchema);
+    const structured = await provider.chatCompletion({
+      model: structuringModel,
+      temperature: 0,
+      maxTokens: 4096,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: `${titlePrefix}${onlyPage.text}` },
+      ],
+      responseFormat: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'receipt_extraction',
+          strict: !input.customSchema,
+          schema: schemaFormat,
+        },
+      },
+    });
+    if (!structured.content.trim() || structured.finishReason === 'length') {
+      throw new Error('The model returned an incomplete structured receipt.');
+    }
+    const finalized = finalizeExtraction(
+      parseStructuredJson(structured.content),
+      onlyPage.text,
+      input.customSchema,
+    );
+    finalized.receipt.page_count = pdf.processedPages;
+    finalized.receipt.source_content_type = 'application/pdf';
+    return {
+      ...finalized,
+      transcript: onlyPage.text,
+      ocrModel: 'pdf-text',
+      structuringModel: structured.model,
+      mode,
+      provider: provider.name,
+      usage: structured.usage,
+      latencyMs: structured.latencyMs,
+    };
+  }
+
+  let totalUsage = zeroUsage();
+  let totalLatencyMs = 0;
+  let usedOcrModel = 'pdf-text';
+  let usedStructuringModel = structuringModel;
+
+  // Short multi-page native-text PDFs (<= 2 pages, <= 2500 chars) can be structured in one call.
+  const allNative = pdf.pages.every((page) => page.hasNativeText);
+  const combinedNativeChars = pdf.pages.reduce(
+    (sum, page) => sum + page.text.length,
+    0,
+  );
+  if (
+    allNative &&
+    pdf.pages.length <= singleShotMaxPages &&
+    combinedNativeChars <= singleShotMaxChars
+  ) {
+    const combinedTranscript = pdf.pages
+      .map(
+        (page) =>
+          `--- PAGE ${page.pageNumber} OF ${pdf.processedPages} ---\n${page.text}`,
+      )
+      .join('\n\n');
+    const structured = await provider.chatCompletion({
+      model: structuringModel,
+      temperature: 0,
+      maxTokens: 4096,
+      messages: [
+        { role: 'system', content: buildReceiptPrompt(input.customSchema) },
+        { role: 'user', content: `${titlePrefix}${combinedTranscript}` },
+      ],
+      responseFormat: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'receipt_extraction',
+          strict: !input.customSchema,
+          schema: schemaFormat,
+        },
+      },
+    });
+    if (!structured.content.trim() || structured.finishReason === 'length') {
+      throw new Error('The model returned an incomplete structured receipt.');
+    }
+    const normalized = normalizeReceipt(
+      parseStructuredJson(structured.content),
+      '',
+    );
+    const merged = mergePageReceipts([normalized], {
+      title: pdf.title,
+      fullTranscript: combinedTranscript,
+    });
+    const finalized = finalizeNormalizedReceipt(merged, input.customSchema);
+    finalized.receipt.page_count = pdf.processedPages;
+    finalized.receipt.source_content_type = 'application/pdf';
+    return {
+      ...finalized,
+      transcript: combinedTranscript,
+      ocrModel: 'pdf-text',
+      structuringModel: structured.model,
+      mode,
+      provider: provider.name,
+      usage: structured.usage,
+      latencyMs: structured.latencyMs,
+    };
+  }
+
+  // Page-by-page hybrid extraction + deterministic merge so large multi-page PDFs
+  // never exceed model context or output token limits.
+  const pageReceipts: Receipt[] = [];
+  const pageTranscripts: string[] = [];
+
+  for (const page of pdf.pages) {
+    const pagePrompt = buildMultiPageReceiptPrompt(
+      page.pageNumber,
+      pdf.processedPages,
+      input.customSchema,
+    );
+
+    if (page.hasNativeText) {
+      const pageText = page.text.trim();
+      if (!pageText) continue;
+      pageTranscripts.push(
+        `--- PAGE ${page.pageNumber} OF ${pdf.processedPages} ---\n${pageText}`,
+      );
+      const structured = await provider.chatCompletion({
+        model: structuringModel,
+        temperature: 0,
+        maxTokens: 4096,
+        messages: [
+          { role: 'system', content: pagePrompt },
+          { role: 'user', content: `${titlePrefix}${pageText}` },
+        ],
+        responseFormat: {
+          type: 'json_schema',
+          json_schema: {
+            name: 'receipt_extraction',
+            strict: !input.customSchema,
+            schema: schemaFormat,
+          },
+        },
+      });
+      totalUsage = addUsage(totalUsage, structured.usage);
+      totalLatencyMs += structured.latencyMs;
+      usedStructuringModel = structured.model;
+      if (!structured.content.trim() || structured.finishReason === 'length') {
+        throw new Error(
+          `The model returned an incomplete structured receipt on page ${page.pageNumber}.`,
+        );
+      }
+      pageReceipts.push(
+        normalizeReceipt(parseStructuredJson(structured.content), ''),
+      );
+      continue;
+    }
+
+    const imageDataUrl = `data:image/jpeg;base64,${page.jpeg.toString(
+      'base64',
+    )}`;
+
+    if (mode === 'single-pass') {
+      const reply = await provider.chatCompletion({
+        model: input.ocrModel,
+        temperature: 0,
+        maxTokens: 4096,
+        messages: [
+          { role: 'system', content: pagePrompt },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `${titlePrefix}Extract all receipt fields, items, and discounts printed on page ${page.pageNumber} of ${pdf.processedPages} into the JSON schema.`,
+              },
+              { type: 'image_url', image_url: { url: imageDataUrl } },
+            ],
+          },
+        ],
+        responseFormat: {
+          type: 'json_schema',
+          json_schema: {
+            name: 'receipt_extraction',
+            strict: !input.customSchema,
+            schema: schemaFormat,
+          },
+        },
+      });
+      totalUsage = addUsage(totalUsage, reply.usage);
+      totalLatencyMs += reply.latencyMs;
+      usedOcrModel = reply.model;
+      usedStructuringModel = reply.model;
+      if (!reply.content.trim() || reply.finishReason === 'length') {
+        throw new Error(
+          `The model returned an incomplete result on page ${page.pageNumber}.`,
+        );
+      }
+      pageReceipts.push(
+        normalizeReceipt(parseStructuredJson(reply.content), ''),
+      );
+      continue;
+    }
+
+    const ocr = await provider.chatCompletion({
+      model: input.ocrModel,
+      temperature: 0,
+      maxTokens: 4096,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: ocrPrompt },
+            { type: 'image_url', image_url: { url: imageDataUrl } },
+          ],
+        },
+      ],
+    });
+    totalUsage = addUsage(totalUsage, ocr.usage);
+    totalLatencyMs += ocr.latencyMs;
+    usedOcrModel = ocr.model;
+    const pageTranscript = ocr.content.trim();
+    if (!pageTranscript || ocr.finishReason === 'length') {
+      throw new Error(
+        `The model returned an incomplete OCR transcription on page ${page.pageNumber}.`,
+      );
+    }
+    pageTranscripts.push(
+      `--- PAGE ${page.pageNumber} OF ${pdf.processedPages} ---\n${pageTranscript}`,
+    );
+
+    const structured = await provider.chatCompletion({
+      model: structuringModel,
+      temperature: 0,
+      maxTokens: 4096,
+      messages: [
+        { role: 'system', content: pagePrompt },
+        { role: 'user', content: `${titlePrefix}${pageTranscript}` },
+      ],
+      responseFormat: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'receipt_extraction',
+          strict: !input.customSchema,
+          schema: schemaFormat,
+        },
+      },
+    });
+    totalUsage = addUsage(totalUsage, structured.usage);
+    totalLatencyMs += structured.latencyMs;
+    usedStructuringModel = structured.model;
+    if (!structured.content.trim() || structured.finishReason === 'length') {
+      throw new Error(
+        `The model returned an incomplete structured receipt on page ${page.pageNumber}.`,
+      );
+    }
+    pageReceipts.push(
+      normalizeReceipt(parseStructuredJson(structured.content), ''),
+    );
+  }
+
+  const fullTranscript = pageTranscripts.join('\n\n');
+  const merged = mergePageReceipts(pageReceipts, {
+    title: pdf.title,
+    fullTranscript,
+  });
+  const finalized = finalizeNormalizedReceipt(merged, input.customSchema);
+  finalized.receipt.page_count = pdf.processedPages;
+  finalized.receipt.source_content_type = 'application/pdf';
+
+  return {
+    ...finalized,
+    transcript: fullTranscript,
+    ocrModel: usedOcrModel,
+    structuringModel: usedStructuringModel,
+    mode,
+    provider: provider.name,
+    usage: totalUsage,
+    latencyMs: totalLatencyMs,
+  };
+}
+
 export async function extractReceipt(
   provider: InferenceProvider,
   input: ExtractReceiptInput,
 ): Promise<ReceiptExtractionResult> {
+  if (
+    input.mediaType === 'application/pdf' &&
+    !input.skipPrepare &&
+    input.page === undefined
+  ) {
+    const pdf = await extractPdfDocument(input.body);
+    return extractPdfReceipt(provider, {
+      pdf,
+      ocrModel: input.ocrModel,
+      structuringModel: input.structuringModel,
+      mode: input.mode,
+      customSchema: input.customSchema,
+    });
+  }
+
   const mode: ExtractionMode = input.mode ?? 'two-pass';
   const structuringModel = input.structuringModel ?? input.ocrModel;
   const base64Image = input.skipPrepare

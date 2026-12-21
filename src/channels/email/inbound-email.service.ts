@@ -16,7 +16,6 @@ import {
 } from 'resend';
 import { DataSource } from 'typeorm';
 import { ReceiptUploadsService } from '../../receipt-uploads/receipt-uploads.service';
-import { rasterizePdfToJpegs, type RasterizedPdfPage } from './pdf-rasterizer';
 
 export interface InboundEmailChannelConfig {
   id: string;
@@ -75,7 +74,6 @@ const SUPPORTED_IMAGE_TYPES = new Set([
 const PDF_CONTENT_TYPE = 'application/pdf';
 const MAX_ATTACHMENTS_PER_EMAIL = 10;
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
-const MAX_PAGES_PER_EMAIL = 20;
 
 const EMAIL_RULE_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DOMAIN_RULE_PATTERN = /^@[a-z0-9-]+(\.[a-z0-9-]+)+$/;
@@ -197,23 +195,13 @@ function buildLocalPartSeed(userEmail: string): string {
 export class InboundEmailService {
   private readonly logger = new Logger(InboundEmailService.name);
   private readonly adapter: ResendInboundAdapter;
-  private readonly rasterizePdf: (
-    bytes: Buffer,
-    maxPages: number,
-  ) => Promise<RasterizedPdfPage[]>;
 
   constructor(
     @InjectDataSource() private readonly database: DataSource,
     private readonly receiptUploads: ReceiptUploadsService,
     @Optional() adapter?: ResendInboundAdapter,
-    @Optional()
-    rasterizePdf?: (
-      bytes: Buffer,
-      maxPages: number,
-    ) => Promise<RasterizedPdfPage[]>,
   ) {
     this.adapter = adapter ?? this.createDefaultResendAdapter();
-    this.rasterizePdf = rasterizePdf ?? rasterizePdfToJpegs;
   }
 
   getInboundDomain(): string {
@@ -532,10 +520,8 @@ export class InboundEmailService {
       }
 
       const uploadIds: string[] = [];
-      let remainingPages = MAX_PAGES_PER_EMAIL;
 
-      for (const { attachment, kind } of supported) {
-        if (remainingPages <= 0) break;
+      for (const { attachment } of supported) {
         if (
           typeof attachment.size === 'number' &&
           attachment.size > MAX_ATTACHMENT_BYTES
@@ -551,36 +537,18 @@ export class InboundEmailService {
           MAX_ATTACHMENT_BYTES,
         );
 
-        if (kind === 'image') {
-          const uploadId = deterministicUuid(
-            `resend:${emailId}:${attachment.id}`,
-          );
-          const created = await this.receiptUploads.upload(
-            uploadId,
-            bytes,
-            channel.user_email,
-          );
-          if (created?.id) {
-            uploadIds.push(created.id);
-            remainingPages -= 1;
-          }
-        } else {
-          const pages = await this.rasterizePdf(bytes, remainingPages);
-          for (const page of pages) {
-            if (remainingPages <= 0) break;
-            const uploadId = deterministicUuid(
-              `resend:${emailId}:${attachment.id}:p${page.pageNumber}`,
-            );
-            const created = await this.receiptUploads.upload(
-              uploadId,
-              page.buffer,
-              channel.user_email,
-            );
-            if (created?.id) {
-              uploadIds.push(created.id);
-              remainingPages -= 1;
-            }
-          }
+        // Queue each image or multi-page PDF as a single unified receipt upload;
+        // the inference worker handles multi-page PDF text extraction, OCR, and page previews.
+        const uploadId = deterministicUuid(
+          `resend:${emailId}:${attachment.id}`,
+        );
+        const created = await this.receiptUploads.upload(
+          uploadId,
+          bytes,
+          channel.user_email,
+        );
+        if (created?.id) {
+          uploadIds.push(created.id);
         }
       }
 
