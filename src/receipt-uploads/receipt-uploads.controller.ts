@@ -9,6 +9,7 @@ import {
   NotFoundException,
   Param,
   Post,
+  Query,
   Request,
   StreamableFile,
   UploadedFile,
@@ -20,9 +21,11 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { UpdateTicketDto } from '../tickets/dto/update-ticket.dto';
 import { ReceiptUploadsService } from './receipt-uploads.service';
 
-const uploadLimit = 8 * 1024 * 1024;
-const receiptId =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const uploadLimit = 15 * 1024 * 1024;
+const maxPreviewPage = 50;
+// Accepts both client-generated UUID v4 and deterministic UUID v5 (e.g. inbound email uploads).
+export const receiptId =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 @UseGuards(JwtAuthGuard)
 @Controller('receipt-uploads')
@@ -75,6 +78,11 @@ export class ReceiptUploadsController {
     return new StreamableFile(photo.bytes, {
       type: photo.type,
       length: photo.bytes.length,
+      ...(photo.type === 'application/pdf'
+        ? {
+            disposition: `inline; filename="receipt-${id.slice(0, 8)}.pdf"`,
+          }
+        : {}),
     });
   }
 
@@ -91,10 +99,25 @@ export class ReceiptUploadsController {
 
   @Get(':id/preview')
   @Header('Cache-Control', 'private, no-store')
-  async preview(@Request() req, @Param('id') id: string) {
+  @Header('X-Content-Type-Options', 'nosniff')
+  async preview(
+    @Request() req,
+    @Param('id') id: string,
+    @Query('page') rawPage?: string,
+  ) {
+    let page = 1;
+    if (rawPage !== undefined && rawPage !== '') {
+      if (!/^\d+$/.test(rawPage)) {
+        throw new NotFoundException('Receipt preview not found.');
+      }
+      page = Number(rawPage);
+      if (!Number.isSafeInteger(page) || page < 1 || page > maxPreviewPage) {
+        throw new NotFoundException('Receipt preview not found.');
+      }
+    }
     const jpeg =
       receiptId.test(id) &&
-      (await this.receipts.preview(id.toLowerCase(), req.user.username));
+      (await this.receipts.preview(id.toLowerCase(), req.user.username, page));
     if (!jpeg) throw new NotFoundException('Receipt preview not found.');
     return new StreamableFile(jpeg, {
       type: 'image/jpeg',

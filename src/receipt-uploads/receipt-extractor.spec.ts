@@ -8,8 +8,8 @@ import {
   type ChatCompletionResult,
   type InferenceProvider,
 } from './inference-provider';
-import { extractReceipt } from './receipt-extractor';
-import { normalizeReceipt } from './receipt-normalization';
+import { extractPdfReceipt, extractReceipt } from './receipt-extractor';
+import { mergePageReceipts, normalizeReceipt } from './receipt-normalization';
 
 function sampleModelOutput() {
   return {
@@ -534,5 +534,221 @@ describe('inference provider configuration and receipt extractor', () => {
     expect(result.receipt.tickets[0].supermarket).toBe('COTO');
     expect(result.receipt.tickets[0].total_amount).toBe('4500.00');
     expect(result.receipt.items[0].total).toBe('4500.00');
+  });
+
+  it('merges multi-page receipts and deduplicates aggregate discount summaries', () => {
+    const merged = mergePageReceipts(
+      [
+        {
+          tickets: [
+            {
+              supermarket: 'Galicia y Bs.',
+              address: '25 De Mayo 741',
+              date: '2026-12-10 09:06:00',
+              payment_method: 'VISA ELECTRON ****6854',
+              total_amount: '186800.83',
+            },
+          ],
+          items: [],
+          adjustments: [],
+        },
+        {
+          tickets: [
+            {
+              supermarket: null,
+              address: null,
+              date: null,
+              payment_method: null,
+              total_amount: null,
+            },
+          ],
+          items: [
+            {
+              name: 'ACEITE GIRASOL NATURA 1,5L',
+              quantity: '2.000',
+              price: '7464.00',
+              total: '14928.00',
+            },
+          ],
+          adjustments: [{ name: 'NATURA 20%', total: '-2987.09' }],
+        },
+        {
+          tickets: [
+            {
+              supermarket: null,
+              address: null,
+              date: null,
+              payment_method: null,
+              total_amount: '17930.91',
+            },
+          ],
+          items: [
+            {
+              name: 'AZUCAR 1 KG',
+              quantity: '2.000',
+              price: '1000.00',
+              total: '2000.00',
+            },
+          ],
+          adjustments: [
+            { name: 'Costo de servicio', total: '3990.00' },
+            { name: 'Ahorro', total: '-2987.09' },
+          ],
+        },
+      ],
+      { title: 'COTO CICSA' },
+    );
+
+    expect(merged.tickets[0]).toEqual({
+      supermarket: 'COTO CICSA',
+      address: '25 De Mayo 741',
+      date: '2026-12-10 09:06:00',
+      payment_method: 'VISA ELECTRON ****6854',
+      total_amount: '17930.91',
+    });
+    expect(merged.items).toHaveLength(2);
+    expect(merged.adjustments).toEqual([
+      { name: 'NATURA 20%', total: '-2987.09' },
+      { name: 'Costo de servicio', total: '3990.00' },
+    ]);
+  });
+
+  it('extracts multi-page native-text PDFs without running vision OCR', async () => {
+    const calls: ChatCompletionRequest[] = [];
+    const mockProvider: InferenceProvider = {
+      name: 'mock-local',
+      baseUrl: 'http://127.0.0.1:8765/v1',
+      async chatCompletion(
+        request: ChatCompletionRequest,
+      ): Promise<ChatCompletionResult> {
+        calls.push(request);
+        if (calls.length === 1) {
+          return {
+            content: JSON.stringify({
+              tickets: [
+                {
+                  supermarket: 'COTO',
+                  address: 'Av. Rivadavia 100',
+                  date: '10/12/2026 09:06:00',
+                  payment_method: 'VISA ELECTRON ****6854',
+                  total_amount: '5.500,00',
+                },
+              ],
+              items: [],
+              adjustments: [],
+            }),
+            finishReason: 'stop',
+            model: request.model,
+            usage: {
+              promptTokens: 100,
+              completionTokens: 50,
+              totalTokens: 150,
+            },
+            latencyMs: 300,
+          };
+        }
+        if (calls.length === 2) {
+          return {
+            content: JSON.stringify({
+              tickets: [
+                {
+                  supermarket: null,
+                  address: null,
+                  date: null,
+                  payment_method: null,
+                  total_amount: null,
+                },
+              ],
+              items: [
+                {
+                  name: 'LECHE ENTERA',
+                  quantity: '2',
+                  price: '2.000,00',
+                  total: '4.000,00',
+                },
+              ],
+              adjustments: [{ name: '25% LACTEOS', total: '-1.000,00' }],
+            }),
+            finishReason: 'stop',
+            model: request.model,
+            usage: {
+              promptTokens: 120,
+              completionTokens: 60,
+              totalTokens: 180,
+            },
+            latencyMs: 350,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            tickets: [
+              {
+                supermarket: null,
+                address: null,
+                date: null,
+                payment_method: null,
+                total_amount: '5.500,00',
+              },
+            ],
+            items: [
+              {
+                name: 'ARROZ 1KG',
+                quantity: '1',
+                price: '2.500,00',
+                total: '2.500,00',
+              },
+            ],
+            adjustments: [{ name: 'Ahorro', total: '-1.000,00' }],
+          }),
+          finishReason: 'stop',
+          model: request.model,
+          usage: { promptTokens: 110, completionTokens: 55, totalTokens: 165 },
+          latencyMs: 320,
+        };
+      },
+    };
+
+    const dummyJpeg = Buffer.from([0xff, 0xd8, 0xff]);
+    const result = await extractPdfReceipt(mockProvider, {
+      pdf: {
+        totalPages: 3,
+        processedPages: 3,
+        title: 'COTO CICSA',
+        pages: [
+          {
+            pageNumber: 1,
+            text: 'Voucher COTO Fecha de compra: 10/12/2026 09:06:00 Total abonado: $5.500,00',
+            hasNativeText: true,
+            jpeg: dummyJpeg,
+          },
+          {
+            pageNumber: 2,
+            text: 'LECHE ENTERA $2.000,00 2 2 4.000,00 $1.000,00 25% LACTEOS',
+            hasNativeText: true,
+            jpeg: dummyJpeg,
+          },
+          {
+            pageNumber: 3,
+            text: 'ARROZ 1KG $2.500,00 1 1 2.500,00 Ahorro $1.000,00 TOTAL $5.500,00',
+            hasNativeText: true,
+            jpeg: dummyJpeg,
+          },
+        ],
+      },
+      ocrModel: 'qwen-vision',
+      structuringModel: 'qwen-text',
+      mode: 'two-pass',
+    });
+
+    expect(calls).toHaveLength(3);
+    expect(calls.every((call) => call.model === 'qwen-text')).toBe(true);
+    expect(result.ocrModel).toBe('pdf-text');
+    expect(result.receipt.page_count).toBe(3);
+    expect(result.receipt.source_content_type).toBe('application/pdf');
+    expect(result.receipt.items).toHaveLength(2);
+    expect(result.receipt.adjustments).toEqual([
+      { name: '25% LACTEOS', total: '-1000.00' },
+    ]);
+    expect(result.receipt.tickets[0].total_amount).toBe('5500.00');
   });
 });

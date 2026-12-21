@@ -24,6 +24,8 @@ export type Receipt = {
   tickets: [Ticket];
   items: Item[];
   adjustments: Adjustment[];
+  page_count?: number;
+  source_content_type?: string;
   custom_fields?: Record<string, unknown>;
   canonical?: CanonicalDocument;
   validation_errors?: SchemaValidationError[];
@@ -111,6 +113,25 @@ export function buildReceiptPrompt(
     '',
     `Additionally populate the "custom_fields" object strictly following this tenant JSON Schema${label}:`,
     JSON.stringify(customSchema.json_schema),
+  ].join('\n');
+}
+
+export function buildMultiPageReceiptPrompt(
+  pageNumber: number,
+  totalPages: number,
+  customSchema?: { name?: string; json_schema: Record<string, unknown> } | null,
+): string {
+  const base = buildReceiptPrompt(customSchema);
+  return [
+    base,
+    '',
+    `This input is page ${pageNumber} of a ${totalPages}-page receipt, voucher, or invoice.`,
+    'Extract only the header fields, purchased items, and adjustments actually printed on this page (use null for fields not shown on this page).',
+    'If this page is a cover or summary page with no itemized products (for example, delivery info, basket/bag counts, or payment details only), return "items": []. Never invent placeholder item names or turn bag/basket counts into products.',
+    'Columns separated by "|" represent distinct table cells; a standalone "-" cell means no discount/zero, not a negative sign for the next column.',
+    'For tabular vouchers/invoices with wrapped product descriptions, combine wrapped lines into the product name, use delivered/billed quantity, unit price, and pre-discount subtotal as item total.',
+    'Include each per-item discount once as a negative adjustment and any service/delivery fee as a positive adjustment.',
+    'Do not emit aggregate discount summary rows (such as "Ahorro" or "Total Descuentos") when individual item discounts are listed across pages.',
   ].join('\n');
 }
 
@@ -460,4 +481,214 @@ export function normalizeReceipt(value: unknown, text: string): Receipt {
     reconcile(receipt, text);
   }
   return receipt;
+}
+
+const summaryDiscountLabel =
+  /^(?:ahorro|ahorro\s+resumen|total\s+descuentos?|descuentos?\s+totales?|total\s+ahorro)$/i;
+
+function dedupeSummaryAdjustments(
+  adjustments: Adjustment[],
+  items: Item[],
+  totalAmount: string | null,
+): Adjustment[] {
+  if (adjustments.length <= 1) return adjustments;
+
+  const parsed = adjustments.map((adj, index) => ({
+    adj,
+    index,
+    num: adj.total !== null ? new Amount(adj.total) : null,
+  }));
+
+  const negatives = parsed.filter(
+    (entry) => entry.num !== null && entry.num.lt(0),
+  );
+  if (negatives.length <= 1) return adjustments;
+
+  const toDrop = new Set<number>();
+
+  // Drop aggregate discount summaries whose magnitude equals the sum of the
+  // other individual negative adjustments (e.g. Coto "Ahorro" repeating item discounts).
+  for (const candidate of negatives) {
+    if (!candidate.num) continue;
+    const otherNegSum = negatives
+      .filter(
+        (other) => other.index !== candidate.index && !toDrop.has(other.index),
+      )
+      .reduce((sum, other) => sum.plus(other.num!), new Amount(0));
+    const matchesOtherSum = candidate.num.minus(otherNegSum).abs().lte('0.05');
+    if (
+      matchesOtherSum &&
+      (summaryDiscountLabel.test(candidate.adj.name?.trim() ?? '') ||
+        negatives.length >= 3)
+    ) {
+      toDrop.add(candidate.index);
+      break;
+    }
+  }
+
+  // Fallback check: if a summary-named negative row breaks reconciliation and
+  // dropping it makes items + adjustments match total_amount, drop it.
+  if (toDrop.size === 0 && totalAmount !== null) {
+    const target = new Amount(totalAmount);
+    const itemsSum = items.reduce(
+      (sum, item) => (item.total ? sum.plus(item.total) : sum),
+      new Amount(0),
+    );
+    const allAdjSum = parsed.reduce(
+      (sum, entry) => (entry.num ? sum.plus(entry.num) : sum),
+      new Amount(0),
+    );
+    if (!itemsSum.plus(allAdjSum).minus(target).abs().lte('0.05')) {
+      for (const candidate of negatives) {
+        if (
+          candidate.num &&
+          summaryDiscountLabel.test(candidate.adj.name?.trim() ?? '') &&
+          itemsSum
+            .plus(allAdjSum.minus(candidate.num))
+            .minus(target)
+            .abs()
+            .lte('0.05')
+        ) {
+          toDrop.add(candidate.index);
+          break;
+        }
+      }
+    }
+  }
+
+  return toDrop.size > 0
+    ? adjustments.filter((_, index) => !toDrop.has(index))
+    : adjustments;
+}
+
+export function mergePageReceipts(
+  pages: Receipt[],
+  options?: { title?: string | null; fullTranscript?: string },
+): Receipt {
+  if (pages.length === 0) {
+    return {
+      tickets: [
+        {
+          supermarket: options?.title?.trim() || null,
+          address: null,
+          date: null,
+          payment_method: null,
+          total_amount: null,
+        },
+      ],
+      items: [],
+      adjustments: [],
+    };
+  }
+
+  const firstNonEmpty = (
+    pick: (ticket: Ticket) => string | null,
+  ): string | null => {
+    for (const page of pages) {
+      const value = pick(page.tickets[0])?.trim();
+      if (value) return value;
+    }
+    return null;
+  };
+
+  const lastNonEmpty = (
+    pick: (ticket: Ticket) => string | null,
+  ): string | null => {
+    for (let i = pages.length - 1; i >= 0; i--) {
+      const value = pick(pages[i].tickets[0])?.trim();
+      if (value) return value;
+    }
+    return null;
+  };
+
+  const mergedTicket: Ticket = {
+    supermarket:
+      firstNonEmpty((t) => t.supermarket) ?? (options?.title?.trim() || null),
+    address: firstNonEmpty((t) => t.address),
+    date: firstNonEmpty((t) => t.date),
+    payment_method: firstNonEmpty((t) => t.payment_method),
+    total_amount: lastNonEmpty((t) => t.total_amount),
+  };
+
+  // If the title clearly names a known brand (e.g. PDF Title "COTO CICSA") while
+  // the model picked up a bank name or generic voucher word on page 1, prefer the PDF title.
+  const pdfTitle = options?.title?.trim();
+  if (
+    pdfTitle &&
+    mergedTicket.supermarket &&
+    /^(?:voucher|comprobante|factura|recibo|galicia\b|bbva\b|santander\b|macro\b|naci[oó]n\b|provincia\b)/i.test(
+      mergedTicket.supermarket,
+    )
+  ) {
+    mergedTicket.supermarket = pdfTitle;
+  }
+
+  const items: Item[] = [];
+  const rawAdjustments: Adjustment[] = [];
+  let mergedCustomFields: Record<string, unknown> | undefined;
+
+  for (const page of pages) {
+    items.push(...page.items);
+    rawAdjustments.push(
+      ...page.adjustments.filter(
+        (adj) =>
+          adj.total !== null &&
+          !new Amount(adj.total).isZero() &&
+          Boolean(adj.name?.trim() || adj.total !== null),
+      ),
+    );
+    if (page.custom_fields) {
+      if (!mergedCustomFields) mergedCustomFields = {};
+      for (const [key, value] of Object.entries(page.custom_fields)) {
+        if (
+          mergedCustomFields[key] === undefined ||
+          mergedCustomFields[key] === null ||
+          mergedCustomFields[key] === ''
+        ) {
+          mergedCustomFields[key] = value;
+        }
+      }
+    }
+  }
+
+  // Light header fallback from full transcript if total or date is still missing.
+  if (options?.fullTranscript?.trim()) {
+    const lines = options.fullTranscript
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!mergedTicket.total_amount) {
+      const totalMatches = lines
+        .map(
+          (line, index) =>
+            line.match(totalLine) ??
+            (line + ' ' + (lines[index + 1] ?? '')).match(totalLine),
+        )
+        .filter((m): m is RegExpMatchArray => Boolean(m));
+      const lastTotal = totalMatches[totalMatches.length - 1];
+      if (lastTotal) mergedTicket.total_amount = amount(lastTotal[1]);
+    }
+    if (!mergedTicket.date) {
+      const printedDate = options.fullTranscript.match(
+        /(\d{2}\/\d{2}\/\d{4})[ \t]+(?:Hora:\s*)?(\d{1,2}:\d{2}(?::\d{2})?)(?:[ \t]+(am|pm)\b)?/i,
+      );
+      if (printedDate) {
+        mergedTicket.date =
+          timestamp(printedDate.slice(1).filter(Boolean).join(' ')) ?? null;
+      }
+    }
+  }
+
+  const adjustments = dedupeSummaryAdjustments(
+    rawAdjustments,
+    items,
+    mergedTicket.total_amount,
+  );
+
+  return {
+    tickets: [mergedTicket],
+    items,
+    adjustments,
+    ...(mergedCustomFields ? { custom_fields: mergedCustomFields } : {}),
+  };
 }
