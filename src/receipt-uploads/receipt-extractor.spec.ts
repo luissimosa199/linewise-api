@@ -11,8 +11,10 @@ import {
 import { extractPdfReceipt, extractReceipt } from './receipt-extractor';
 import {
   extractArgentineCuit,
+  inferFallbackCategory,
   isValidArgentineCuit,
   mergePageReceipts,
+  normalizeCategory,
   normalizeReceipt,
   normalizeTaxId,
   receiptFormat,
@@ -97,6 +99,7 @@ describe('receipt normalization', () => {
       payment_method: 'Visa Débito 1234 Cts:01',
       total_amount: '2300.00',
       tax_id: null,
+      category: 'Groceries',
     });
     expect(receipt.items).toEqual([
       {
@@ -224,6 +227,57 @@ describe('receipt normalization', () => {
     ).toEqual([{ name: 'DESCUENTOS', total: '-9510.00' }]);
   });
 
+  it('normalizes LLM expense categories and infers fallback categories for first-time vendors', () => {
+    const ticketSchema = (
+      receiptFormat.properties as {
+        tickets: {
+          items: { required: string[]; properties: Record<string, unknown> };
+        };
+      }
+    ).tickets.items;
+    expect(ticketSchema.required).toContain('category');
+    expect(ticketSchema.properties).toHaveProperty('category');
+
+    expect(normalizeCategory('Supermercado')).toBe('Groceries');
+    expect(normalizeCategory('Combustible')).toBe('Fuel & Transport');
+    expect(normalizeCategory('Farmacia')).toBe('Pharmacy & Health');
+    expect(normalizeCategory('Custom GL 6100')).toBe('Custom GL 6100');
+    expect(normalizeCategory('   ')).toBeNull();
+
+    const inferred = normalizeReceipt(sampleModelOutput(), '');
+    expect(inferred.tickets[0].category).toBe('Groceries');
+
+    const explicitLlm = normalizeReceipt(
+      {
+        ...sampleModelOutput(),
+        tickets: [
+          {
+            ...sampleModelOutput().tickets[0],
+            supermarket: 'YPF Full',
+            category: 'Nafta',
+          },
+        ],
+      },
+      '',
+    );
+    expect(explicitLlm.tickets[0].category).toBe('Fuel & Transport');
+
+    expect(
+      inferFallbackCategory({
+        tickets: [
+          {
+            supermarket: 'Unknown Boutique',
+            address: null,
+            date: null,
+            payment_method: null,
+            total_amount: null,
+          },
+        ],
+        items: [],
+      }),
+    ).toBeNull();
+  });
+
   it('recovers weighted line items without folding product codes into the price', () => {
     const receipt = normalizeReceipt(
       sampleModelOutput(),
@@ -242,7 +296,9 @@ describe('receipt normalization', () => {
   it('extracts and normalizes Argentine CUITs and preserves tax_id across canonical round-trips', () => {
     const ticketSchema = (
       receiptFormat.properties as {
-        tickets: { items: { required: string[]; properties: Record<string, unknown> } };
+        tickets: {
+          items: { required: string[]; properties: Record<string, unknown> };
+        };
       }
     ).tickets.items;
     expect(ticketSchema.required).toContain('tax_id');
@@ -656,7 +712,10 @@ describe('inference provider configuration and receipt extractor', () => {
           ],
         },
       ],
-      { title: 'COTO CICSA', fullTranscript: 'COTO C.I.C.S.A.\nCUIT: 30-54808315-6' },
+      {
+        title: 'COTO CICSA',
+        fullTranscript: 'COTO C.I.C.S.A.\nCUIT: 30-54808315-6',
+      },
     );
 
     expect(merged.tickets[0]).toEqual({
@@ -666,6 +725,7 @@ describe('inference provider configuration and receipt extractor', () => {
       payment_method: 'VISA ELECTRON ****6854',
       total_amount: '17930.91',
       tax_id: '30548083156',
+      category: 'Groceries',
     });
     expect(merged.items).toHaveLength(2);
     expect(merged.adjustments).toEqual([
