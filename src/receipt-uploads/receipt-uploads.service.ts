@@ -1,4 +1,8 @@
-import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+} from '@aws-sdk/client-s3';
 import {
   BadRequestException,
   ConflictException,
@@ -206,6 +210,59 @@ export class ReceiptUploadsService {
     } finally {
       client.destroy();
     }
+  }
+
+  async remove(
+    id: string,
+    userEmail: string,
+  ): Promise<{ deleted: true; id: string }> {
+    const [removed] = await this.database.query<
+      Array<{
+        id: string;
+        bucket: string;
+        object_key: string;
+        parse_result: Receipt | null;
+      }>
+    >(
+      `DELETE FROM receipt_uploads
+       WHERE id = $1 AND user_email = $2
+       RETURNING id, bucket, object_key, parse_result`,
+      [id, userEmail],
+    );
+    if (!removed) {
+      throw new NotFoundException('Receipt upload not found.');
+    }
+
+    // Best-effort cleanup of stored original and processed page previews.
+    try {
+      const client = createReceiptStorage();
+      try {
+        const pageCount = Math.min(
+          50,
+          Math.max(1, Number(removed.parse_result?.page_count ?? 1) || 1),
+        );
+        const keys = [removed.object_key];
+        for (let page = 1; page <= pageCount; page++) {
+          keys.push(pagePreviewKey(removed.object_key, page));
+        }
+        await Promise.all(
+          keys.map((key) =>
+            client
+              .send(
+                new DeleteObjectCommand({ Bucket: removed.bucket, Key: key }),
+                { abortSignal: AbortSignal.timeout(10000) },
+              )
+              .catch(() => undefined),
+          ),
+        );
+      } finally {
+        client.destroy();
+      }
+    } catch {
+      // Storage cleanup failures must not roll back or fail an already-deleted row.
+    }
+
+    return { deleted: true, id: removed.id };
   }
 
   async saveToTickets(

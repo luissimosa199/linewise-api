@@ -3,6 +3,7 @@ import {
   Body,
   ConflictException,
   Controller,
+  Delete,
   Get,
   Header,
   Headers,
@@ -141,5 +142,13 @@ export class ReceiptUploadsController {
       body,
       idempotencyKey,
     );
+  }
+
+  @Delete(':id')
+  async remove(@Request() req, @Param('id') id: string) {
+    if (!receiptId.test(id)) {
+      throw new NotFoundException('Receipt upload not found.');
+    }
+    return this.receipts.remove(id.toLowerCase(), req.user.username);
   }
 }
