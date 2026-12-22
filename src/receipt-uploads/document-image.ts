@@ -321,7 +321,11 @@ export async function extractPdfDocument(
   }
 }
 
-async function renderPdf(body: Buffer, pageNumber: number): Promise<Buffer> {
+async function renderPdf(
+  body: Buffer,
+  pageNumber: number,
+  edgeLimit = maxEdge,
+): Promise<Buffer> {
   const pdfjs = await loadPdfJs();
   const { getDocument, PasswordException, VerbosityLevel } = pdfjs;
   const loading = getDocument({
@@ -345,7 +349,7 @@ async function renderPdf(body: Buffer, pageNumber: number): Promise<Buffer> {
     }
     const page = (await pdf.getPage(pageNumber)) as unknown as PDFPageProxy;
     try {
-      return await renderPdfPage(page, pdfjs, maxEdge);
+      return await renderPdfPage(page, pdfjs, edgeLimit);
     } finally {
       page.cleanup();
     }
@@ -539,4 +543,14 @@ export async function prepareImage(
   page = 1,
 ) {
   return (await prepareReceiptJpeg(contentType, body, page)).toString('base64');
+}
+
+export async function renderPdfFirstPageForHash(
+  body: Buffer,
+): Promise<Buffer | null> {
+  try {
+    return await renderPdf(body, 1, 512);
+  } catch {
+    return null;
+  }
 }

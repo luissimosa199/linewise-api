@@ -11,6 +11,10 @@ export function pagePreviewKey(originalKey: string, pageNumber = 1) {
     : `${originalKey}.page-${pageNumber}.jpg`;
 }
 
+export function displayPreviewKey(originalKey: string) {
+  return originalKey + '.display.webp';
+}
+
 export async function storePreview(
   storage: S3Client,
   job: { bucket: string; object_key: string },
@@ -49,6 +53,30 @@ export async function storePagePreviews(
       );
     });
   }
+}
+
+export async function storeDisplayPreview(
+  storage: S3Client,
+  job: { bucket: string; object_key: string },
+  webp: Buffer,
+) {
+  const body =
+    webp.length <= 4 * 1024 * 1024
+      ? webp
+      : await sharp(webp)
+          .resize(800, 3200, { fit: 'inside', withoutEnlargement: true })
+          .webp({ quality: 75, effort: 2 })
+          .toBuffer();
+  await storage.send(
+    new PutObjectCommand({
+      Bucket: job.bucket,
+      Key: displayPreviewKey(job.object_key),
+      ContentType: 'image/webp',
+      CacheControl: 'private, no-store',
+      Body: body,
+    }),
+    { abortSignal: AbortSignal.timeout(30000) },
+  );
 }
 
 export function createReceiptStorage() {

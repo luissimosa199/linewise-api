@@ -19,9 +19,10 @@ describe('processed receipt previews', () => {
     } as unknown as DataSource);
     await service.inbox('owner@example.com');
     expect(query).toHaveBeenCalledWith(
-      expect.stringContaining('ORDER BY created_at DESC, id DESC LIMIT 100'),
+      expect.stringContaining('ORDER BY created_at DESC, id DESC'),
       ['owner@example.com'],
     );
+    expect(query.mock.calls[0][0]).not.toContain('LIMIT 100');
   });
 
   it('checks ownership and completion before accessing private storage', async () => {
@@ -43,16 +44,33 @@ describe('processed receipt previews', () => {
     expect(client).not.toHaveBeenCalled();
   });
 
-  it('writes and reads the worker JPEG separately and handles older uploads', async () => {
+  it('prefers the display WebP preview, falls back to legacy JPEG, and reads original separately', async () => {
     const job = { bucket: 'private', object_key: 'receipts/id.png' };
     const jpeg = Buffer.from([0xff, 0xd8, 0xff]);
+    const webp = Buffer.from('RIFF0000WEBP', 'ascii');
+    const png = Buffer.from('89504e470d0a1a0a', 'hex');
     const send = jest
       .fn()
+      // 1. storePreview (legacy/OCR JPEG)
       .mockResolvedValueOnce({})
+      // 2. storeDisplayPreview (display WebP)
+      .mockResolvedValueOnce({})
+      // 3. preview() -> hits .display.webp immediately
+      .mockResolvedValueOnce({
+        Body: { transformToByteArray: async () => webp },
+      })
+      // 4-5. preview() -> .display.webp missing, falls back to .processed.jpg
+      .mockRejectedValueOnce({ name: 'NoSuchKey' })
       .mockResolvedValueOnce({
         Body: { transformToByteArray: async () => jpeg },
       })
-      .mockRejectedValueOnce({ name: 'NoSuchKey' });
+      // 6-7. preview() -> both missing -> null
+      .mockRejectedValueOnce({ name: 'NoSuchKey' })
+      .mockRejectedValueOnce({ name: 'NoSuchKey' })
+      // 8. original() -> reads raw object_key
+      .mockResolvedValueOnce({
+        Body: { transformToByteArray: async () => png },
+      });
     const client = { send, destroy: jest.fn() } as unknown as ReturnType<
       typeof storage.createReceiptStorage
     >;
@@ -61,6 +79,7 @@ describe('processed receipt previews', () => {
     const service = new ReceiptUploadsService({
       query,
     } as unknown as DataSource);
+
     await storage.storePreview(client, job, jpeg);
     expect(send.mock.calls[0][0].input).toMatchObject({
       Bucket: 'private',
@@ -68,25 +87,44 @@ describe('processed receipt previews', () => {
       Body: jpeg,
       ContentType: 'image/jpeg',
     });
-    await expect(service.preview('id', 'owner@example.com')).resolves.toEqual(
-      jpeg,
+
+    await storage.storeDisplayPreview(client, job, webp);
+    expect(send.mock.calls[1][0].input).toMatchObject({
+      Bucket: 'private',
+      Key: 'receipts/id.png.display.webp',
+      Body: webp,
+      ContentType: 'image/webp',
+    });
+
+    await expect(service.preview('id', 'owner@example.com')).resolves.toEqual({
+      bytes: webp,
+      type: 'image/webp',
+    });
+    expect(send.mock.calls[2][0].input.Key).toBe(
+      'receipts/id.png.display.webp',
     );
-    expect(send.mock.calls[1][0].input.Key).toBe(
+
+    await expect(service.preview('id', 'owner@example.com')).resolves.toEqual({
+      bytes: jpeg,
+      type: 'image/jpeg',
+    });
+    expect(send.mock.calls[3][0].input.Key).toBe(
+      'receipts/id.png.display.webp',
+    );
+    expect(send.mock.calls[4][0].input.Key).toBe(
       'receipts/id.png.processed.jpg',
     );
+
     await expect(
       service.preview('id', 'owner@example.com'),
     ).resolves.toBeNull();
-    const png = Buffer.from('89504e470d0a1a0a', 'hex');
-    send.mockResolvedValueOnce({
-      Body: { transformToByteArray: async () => png },
-    });
+
     await expect(service.original('id', 'owner@example.com')).resolves.toEqual({
       bytes: png,
       type: 'image/png',
     });
-    expect(send.mock.calls[3][0].input.Key).toBe(job.object_key);
-    expect(client.destroy).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[7][0].input.Key).toBe(job.object_key);
+    expect(client.destroy).toHaveBeenCalledTimes(4);
   });
 
   it('stores and reads numbered page previews for multi-page PDFs', async () => {
@@ -120,7 +158,7 @@ describe('processed receipt previews', () => {
 
     await expect(
       service.preview('id', 'owner@example.com', 2),
-    ).resolves.toEqual(page2);
+    ).resolves.toEqual({ bytes: page2, type: 'image/jpeg' });
     expect(send.mock.calls[2][0].input.Key).toBe('receipts/id.pdf.page-2.jpg');
   });
 });
@@ -140,9 +178,10 @@ describe('ReceiptUploadsController UUID v5 and page previews', () => {
       parse_error: null,
       ticket_id: null,
     });
-    const preview = jest
-      .fn()
-      .mockResolvedValue(Buffer.from([0xff, 0xd8, 0xff]));
+    const preview = jest.fn().mockResolvedValue({
+      bytes: Buffer.from([0xff, 0xd8, 0xff]),
+      type: 'image/jpeg' as const,
+    });
     const remove = jest.fn().mockResolvedValue({ deleted: true, id: v5Id });
     const controller = new ReceiptUploadsController({
       status,
@@ -478,6 +517,7 @@ describe('ReceiptUploadsService', () => {
     );
     expect(send.mock.calls.map((call) => call[0].input.Key)).toEqual([
       `receipts/${id}.pdf`,
+      `receipts/${id}.pdf.display.webp`,
       `receipts/${id}.pdf.processed.jpg`,
       `receipts/${id}.pdf.page-2.jpg`,
     ]);
@@ -489,5 +529,86 @@ describe('ReceiptUploadsService', () => {
     await expect(
       missingService.remove(id, 'other@example.com'),
     ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('applies category precedence: explicit override > vendor rule > LLM suggestion', async () => {
+    const makeJob = () => ({
+      id: '11111111-1111-4111-8111-111111111111',
+      status: 'saved',
+      parse_result: {
+        tickets: [
+          {
+            supermarket: 'Disco',
+            address: 'Av. Demo 123',
+            date: '2026-12-10 12:00:00',
+            payment_method: 'Visa Débito 1234',
+            total_amount: '100.00',
+            category: 'Groceries',
+          },
+        ],
+        items: [
+          { name: 'LECHE', quantity: '1.000', price: '100.00', total: '100.00' },
+        ],
+        adjustments: [],
+      },
+      parse_error: null,
+      ticket_id: null,
+    });
+
+    const runSave = async (vendorRuleCategory: string | null, overrideCategory?: string) => {
+      const queries: Array<{ sql: string; params: unknown[] }> = [];
+      const manager = {
+        query: jest.fn(async (sql: string, params: unknown[]) => {
+          queries.push({ sql, params });
+          if (sql.includes('SELECT id, status, parse_result')) {
+            return [makeJob()];
+          }
+          return [];
+        }),
+      };
+      const database = {
+        transaction: jest.fn((cb: (m: typeof manager) => Promise<unknown>) => cb(manager)),
+      } as unknown as DataSource;
+      const vendorMemory = {
+        applyRuleToDocument: jest.fn().mockResolvedValue(
+          vendorRuleCategory
+            ? {
+                matched: true,
+                appliedFields: ['category'],
+                supermarket: 'DISCO',
+                category: vendorRuleCategory,
+                provenancePatch: { vendor_rule_id: 'rule-1' },
+              }
+            : { matched: false, appliedFields: [], provenancePatch: {} },
+        ),
+      };
+      const service = new ReceiptUploadsService(database, vendorMemory as any);
+      await service.saveToTickets(
+        '11111111-1111-4111-8111-111111111111',
+        'demo@example.com',
+        overrideCategory ? { category: overrideCategory } : undefined,
+      );
+      const insert = queries.find((q) => q.sql.includes('INSERT INTO tickets'));
+      return {
+        category: insert?.params[10],
+        provenance: JSON.parse(String(insert?.params[15] ?? '{}')),
+      };
+    };
+
+    // 1. No vendor rule, no override -> uses LLM suggestion and tags provenance
+    const fromLlm = await runSave(null);
+    expect(fromLlm.category).toBe('Groceries');
+    expect(fromLlm.provenance.category_source).toBe('llm_suggested');
+
+    // 2. Vendor rule exists -> overrides LLM suggestion
+    const fromRule = await runSave('Office Pantry');
+    expect(fromRule.category).toBe('Office Pantry');
+    expect(fromRule.provenance.category_source).toBeUndefined();
+    expect(fromRule.provenance.vendor_rule_id).toBe('rule-1');
+
+    // 3. Explicit user override -> wins over both
+    const fromOverride = await runSave(null, 'Custom Category');
+    expect(fromOverride.category).toBe('Custom Category');
+    expect(fromOverride.provenance.category_source).toBeUndefined();
   });
 });

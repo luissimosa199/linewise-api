@@ -206,6 +206,7 @@ export function canonicalDocumentToReceipt(doc: CanonicalDocument): Receipt {
     date: doc.document.date,
     payment_method: doc.document.payment_method,
     total_amount: doc.totals.total.toFixed(2),
+    tax_id: doc.vendor.tax_id ?? null,
   };
 
   const items = doc.line_items.map((item) => ({

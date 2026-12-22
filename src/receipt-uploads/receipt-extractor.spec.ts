@@ -9,7 +9,20 @@ import {
   type InferenceProvider,
 } from './inference-provider';
 import { extractPdfReceipt, extractReceipt } from './receipt-extractor';
-import { mergePageReceipts, normalizeReceipt } from './receipt-normalization';
+import {
+  extractArgentineCuit,
+  inferFallbackCategory,
+  isValidArgentineCuit,
+  mergePageReceipts,
+  normalizeCategory,
+  normalizeReceipt,
+  normalizeTaxId,
+  receiptFormat,
+} from './receipt-normalization';
+import {
+  canonicalDocumentToReceipt,
+  receiptToCanonicalDocument,
+} from '../schemas/canonical-document.schema';
 
 function sampleModelOutput() {
   return {
@@ -85,6 +98,8 @@ describe('receipt normalization', () => {
       date: '2026-11-29 10:30:00',
       payment_method: 'Visa Débito 1234 Cts:01',
       total_amount: '2300.00',
+      tax_id: null,
+      category: 'Groceries',
     });
     expect(receipt.items).toEqual([
       {
@@ -212,6 +227,57 @@ describe('receipt normalization', () => {
     ).toEqual([{ name: 'DESCUENTOS', total: '-9510.00' }]);
   });
 
+  it('normalizes LLM expense categories and infers fallback categories for first-time vendors', () => {
+    const ticketSchema = (
+      receiptFormat.properties as {
+        tickets: {
+          items: { required: string[]; properties: Record<string, unknown> };
+        };
+      }
+    ).tickets.items;
+    expect(ticketSchema.required).toContain('category');
+    expect(ticketSchema.properties).toHaveProperty('category');
+
+    expect(normalizeCategory('Supermercado')).toBe('Groceries');
+    expect(normalizeCategory('Combustible')).toBe('Fuel & Transport');
+    expect(normalizeCategory('Farmacia')).toBe('Pharmacy & Health');
+    expect(normalizeCategory('Custom GL 6100')).toBe('Custom GL 6100');
+    expect(normalizeCategory('   ')).toBeNull();
+
+    const inferred = normalizeReceipt(sampleModelOutput(), '');
+    expect(inferred.tickets[0].category).toBe('Groceries');
+
+    const explicitLlm = normalizeReceipt(
+      {
+        ...sampleModelOutput(),
+        tickets: [
+          {
+            ...sampleModelOutput().tickets[0],
+            supermarket: 'YPF Full',
+            category: 'Nafta',
+          },
+        ],
+      },
+      '',
+    );
+    expect(explicitLlm.tickets[0].category).toBe('Fuel & Transport');
+
+    expect(
+      inferFallbackCategory({
+        tickets: [
+          {
+            supermarket: 'Unknown Boutique',
+            address: null,
+            date: null,
+            payment_method: null,
+            total_amount: null,
+          },
+        ],
+        items: [],
+      }),
+    ).toBeNull();
+  });
+
   it('recovers weighted line items without folding product codes into the price', () => {
     const receipt = normalizeReceipt(
       sampleModelOutput(),
@@ -225,6 +291,56 @@ describe('receipt normalization', () => {
         total: '1000.00',
       },
     ]);
+  });
+
+  it('extracts and normalizes Argentine CUITs and preserves tax_id across canonical round-trips', () => {
+    const ticketSchema = (
+      receiptFormat.properties as {
+        tickets: {
+          items: { required: string[]; properties: Record<string, unknown> };
+        };
+      }
+    ).tickets.items;
+    expect(ticketSchema.required).toContain('tax_id');
+    expect(ticketSchema.properties).toHaveProperty('tax_id');
+
+    expect(isValidArgentineCuit('30590360763')).toBe(true);
+    expect(isValidArgentineCuit('30590360764')).toBe(false);
+    expect(normalizeTaxId('CUIT: 30-59036076-3')).toBe('30590360763');
+    expect(normalizeTaxId('12-3456789')).toBe('123456789');
+
+    const discoText = [
+      'DISCO MORON II',
+      'CENCOSUD S.A.',
+      'CUIT: 30590360763 - IIBB - CM: 902-30590360763',
+      'DOM.COM. Intendente Garcia Silva 855',
+      '11/12/2026 18:00:34',
+      'TOTAL 79.600,57',
+    ].join('\n');
+    expect(extractArgentineCuit(discoText)).toBe('30590360763');
+    expect(extractArgentineCuit('IIBB - CM: 902-30590360763')).toBeNull();
+
+    const fromTranscript = normalizeReceipt(sampleModelOutput(), discoText);
+    expect(fromTranscript.tickets[0].tax_id).toBe('30590360763');
+
+    const fromModel = normalizeReceipt(
+      {
+        ...sampleModelOutput(),
+        tickets: [
+          {
+            ...sampleModelOutput().tickets[0],
+            tax_id: '30-59036076-3',
+          },
+        ],
+      },
+      '',
+    );
+    expect(fromModel.tickets[0].tax_id).toBe('30590360763');
+
+    const canonical = receiptToCanonicalDocument(fromTranscript);
+    expect(canonical.vendor.tax_id).toBe('30590360763');
+    const roundTripped = canonicalDocumentToReceipt(canonical);
+    expect(roundTripped.tickets[0].tax_id).toBe('30590360763');
   });
 });
 
@@ -596,7 +712,10 @@ describe('inference provider configuration and receipt extractor', () => {
           ],
         },
       ],
-      { title: 'COTO CICSA' },
+      {
+        title: 'COTO CICSA',
+        fullTranscript: 'COTO C.I.C.S.A.\nCUIT: 30-54808315-6',
+      },
     );
 
     expect(merged.tickets[0]).toEqual({
@@ -605,6 +724,8 @@ describe('inference provider configuration and receipt extractor', () => {
       date: '2026-12-10 09:06:00',
       payment_method: 'VISA ELECTRON ****6854',
       total_amount: '17930.91',
+      tax_id: '30548083156',
+      category: 'Groceries',
     });
     expect(merged.items).toHaveLength(2);
     expect(merged.adjustments).toEqual([

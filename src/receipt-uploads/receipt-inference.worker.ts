@@ -3,6 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DataSource } from 'typeorm';
+import { resolveCustomSchemaFromDb } from '../schemas/schemas.service';
+import { findTier2Duplicate } from './dedup-guard.service';
+import { extractPdfDocument, prepareReceiptJpeg } from './document-image';
 import {
   createInferenceProviderFromEnv,
   InferenceAuthorizationError,
@@ -10,14 +13,15 @@ import {
   InferenceTerminalError,
   type InferenceRuntimeConfig,
 } from './inference-provider';
+import { prepareReceiptDisplayWebp } from './receipt-display';
 import { extractPdfReceipt, extractReceipt } from './receipt-extractor';
+import type { Receipt } from './receipt-normalization';
 import {
   createReceiptStorage,
+  storeDisplayPreview,
   storePagePreviews,
   storePreview,
 } from './receipt-storage';
-import { extractPdfDocument, prepareReceiptJpeg } from './document-image';
-import { resolveCustomSchemaFromDb } from '../schemas/schemas.service';
 
 const maxAttempts = 8;
 const maxUpload = 15 * 1024 * 1024;
@@ -30,6 +34,7 @@ type Job = {
   content_type: string;
   parse_attempts: number;
   user_email?: string | null;
+  duplicate_resolution?: string | null;
 };
 
 async function claim(database: DataSource, token: string) {
@@ -45,10 +50,12 @@ async function claim(database: DataSource, token: string) {
   const [job] = await database.query<Job[]>(
     `WITH candidate AS (
        SELECT id FROM receipt_uploads
-       WHERE parse_attempts < $2 AND (
-         (status = 'awaiting_parser' AND parse_available_at <= now())
-         OR (status = 'processing' AND lease_expires_at <= now())
-       )
+       WHERE parse_attempts < $2
+         AND (duplicate_resolution IS NULL OR duplicate_resolution = 'kept_both')
+         AND (
+           (status = 'awaiting_parser' AND parse_available_at <= now())
+           OR (status = 'processing' AND lease_expires_at <= now())
+         )
        ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
      ), claimed AS (
        UPDATE receipt_uploads AS uploads
@@ -56,7 +63,7 @@ async function claim(database: DataSource, token: string) {
          lease_token = $1, lease_expires_at = now() + interval '70 minutes',
          updated_at = now()
        FROM candidate WHERE uploads.id = candidate.id
-       RETURNING uploads.id, bucket, object_key, content_type, parse_attempts, user_email
+       RETURNING uploads.id, bucket, object_key, content_type, parse_attempts, user_email, duplicate_resolution
      )
      SELECT * FROM claimed`,
     [token, maxAttempts],
@@ -104,7 +111,7 @@ async function processOne(
   if (!job) return false;
 
   let outcome:
-    | { result: unknown }
+    | { result: Receipt }
     | { error: string; terminal: boolean; retryAfterSec?: number };
   try {
     const body = await downloadReceipt(job, storage);
@@ -113,7 +120,6 @@ async function processOne(
           () => null,
         )
       : null;
-
     if (job.content_type === 'application/pdf') {
       const pdf = await extractPdfDocument(body, maxPdfPages);
       const extracted = await extractPdfReceipt(inference.provider, {
@@ -128,7 +134,9 @@ async function processOne(
       outcome = { result: extracted.receipt };
     } else {
       const jpeg = await prepareReceiptJpeg(job.content_type, body);
-      const extracted = await extractReceipt(inference.provider, {
+      // Start OCR/VLM extraction first so network/model latency begins immediately,
+      // and generate the human-display WebP concurrently in the background.
+      const extractionPromise = extractReceipt(inference.provider, {
         mediaType: 'image/jpeg',
         body: jpeg,
         skipPrepare: true,
@@ -137,12 +145,37 @@ async function processOne(
         mode: inference.mode,
         customSchema,
       });
+      const displayPromise = prepareReceiptDisplayWebp(
+        job.content_type,
+        body,
+      ).catch((error) => {
+        console.warn(
+          'Could not prepare the display receipt preview:',
+          String(error).slice(0, 300),
+        );
+        return null;
+      });
+      let extracted: Awaited<typeof extractionPromise>;
+      try {
+        extracted = await extractionPromise;
+      } finally {
+        // Let any in-flight WASM work settle before claiming the next job.
+        await displayPromise;
+      }
+      const display = await displayPromise;
       extracted.receipt.page_count = 1;
       extracted.receipt.source_content_type = job.content_type;
-      // A preview outage must not discard a successful extraction or rerun OCR.
-      await storePreview(storage, job, jpeg).catch(() => {
-        console.warn('Could not store the processed receipt preview.');
-      });
+      // Preview outages must not discard a successful extraction or rerun OCR.
+      await Promise.all([
+        storePreview(storage, job, jpeg).catch(() => {
+          console.warn('Could not store the processed receipt preview.');
+        }),
+        display
+          ? storeDisplayPreview(storage, job, display.buffer).catch(() => {
+              console.warn('Could not store the display receipt preview.');
+            })
+          : Promise.resolve(),
+      ]);
       outcome = { result: extracted.receipt };
     }
   } catch (error) {
@@ -180,13 +213,46 @@ async function processOne(
   }
 
   if ('result' in outcome) {
-    await database.query(
-      `UPDATE receipt_uploads
-       SET status = 'saved', parse_result = $3::jsonb, parse_error = NULL,
-         lease_token = NULL, lease_expires_at = NULL, updated_at = now()
-       WHERE id = $1 AND lease_token = $2 AND status = 'processing'`,
-      [job.id, token, JSON.stringify(outcome.result)],
-    );
+    const header = outcome.result?.tickets?.[0];
+    const tier2Match =
+      job.user_email && job.duplicate_resolution !== 'kept_both' && header
+        ? await findTier2Duplicate(database, {
+            userEmail: job.user_email,
+            excludeUploadId: job.id,
+            vendorName: header.supermarket,
+            purchaseDate: header.date,
+            totalAmount: header.total_amount,
+            currency: (header as { currency?: string }).currency,
+          }).catch(() => null)
+        : null;
+
+    if (tier2Match) {
+      await database.query(
+        `UPDATE receipt_uploads
+         SET status = 'saved', parse_result = $3::jsonb, parse_error = NULL,
+           duplicate_reason = $4, duplicate_of_ticket_id = $5,
+           duplicate_of_upload_id = COALESCE(duplicate_of_upload_id, $6),
+           duplicate_resolution = 'pending',
+           lease_token = NULL, lease_expires_at = NULL, updated_at = now()
+         WHERE id = $1 AND lease_token = $2 AND status = 'processing'`,
+        [
+          job.id,
+          token,
+          JSON.stringify(outcome.result),
+          tier2Match.duplicate_reason,
+          tier2Match.duplicate_of_ticket_id,
+          tier2Match.duplicate_of_upload_id,
+        ],
+      );
+    } else {
+      await database.query(
+        `UPDATE receipt_uploads
+         SET status = 'saved', parse_result = $3::jsonb, parse_error = NULL,
+           lease_token = NULL, lease_expires_at = NULL, updated_at = now()
+         WHERE id = $1 AND lease_token = $2 AND status = 'processing'`,
+        [job.id, token, JSON.stringify(outcome.result)],
+      );
+    }
     return true;
   }
 
