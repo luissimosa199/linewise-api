@@ -23,6 +23,14 @@ import {
   type DuplicateResolution,
   type ResolveDuplicateAction,
 } from './dedup-guard.service';
+import {
+  fromMinorUnits,
+  reconcileMath,
+  TaxBreakdownLineSchema,
+  toMinorUnits,
+  type MathOverrideAudit,
+  type TaxBreakdownLine,
+} from './math-reconciler';
 import type { Receipt } from './receipt-normalization';
 import {
   createReceiptStorage,
@@ -507,6 +515,29 @@ export class ReceiptUploadsService {
               desc_amount: Math.abs(toNumber(adj.total, 0)),
             }));
 
+      const validTaxLines: TaxBreakdownLine[] = Array.isArray(
+        overrides?.tax_lines,
+      )
+        ? overrides.tax_lines
+            .map((line) => TaxBreakdownLineSchema.safeParse(line))
+            .filter(
+              (result): result is { success: true; data: TaxBreakdownLine } =>
+                result.success,
+            )
+            .map((result) => result.data)
+        : [];
+
+      const taxLinesTaxes = fromMinorUnits(
+        validTaxLines
+          .filter((line) => line.category === 'tax')
+          .reduce((sum, line) => sum + (toMinorUnits(line.amount) ?? 0), 0),
+      );
+      const taxLinesPerceptions = fromMinorUnits(
+        validTaxLines
+          .filter((line) => line.category === 'perception')
+          .reduce((sum, line) => sum + (toMinorUnits(line.amount) ?? 0), 0),
+      );
+
       const inferredTaxes = parsedAdjustments
         .filter((adj) => toNumber(adj.total, 0) > 0)
         .reduce((sum, adj) => sum + toNumber(adj.total, 0), 0);
@@ -514,20 +545,28 @@ export class ReceiptUploadsService {
       const taxes =
         overrides?.taxes !== undefined
           ? toNumber(overrides.taxes, 0)
+          : validTaxLines.length > 0
+          ? taxLinesTaxes
           : Number(inferredTaxes.toFixed(2));
       const perceptions =
         overrides?.perceptions !== undefined
           ? toNumber(overrides.perceptions, 0)
+          : validTaxLines.length > 0
+          ? taxLinesPerceptions
           : 0;
       const discountSum = discountsToSave.reduce(
         (sum, d) => sum + d.desc_amount,
         0,
       );
-      const computedSum =
-        itemsToSave.reduce((sum, item) => sum + toNumber(item.total, 0), 0) +
-        taxes +
-        perceptions -
-        discountSum;
+      const computedSum = fromMinorUnits(
+        itemsToSave.reduce(
+          (sum, item) => sum + (toMinorUnits(item.total) ?? 0),
+          0,
+        ) +
+          (toMinorUnits(taxes) ?? 0) +
+          (toMinorUnits(perceptions) ?? 0) -
+          (toMinorUnits(discountSum) ?? 0),
+      );
 
       const totalAmount =
         overrides?.total_amount !== undefined
@@ -551,6 +590,43 @@ export class ReceiptUploadsService {
         ''
       ).trim();
 
+      const nowIso = new Date().toISOString();
+      const rawOverride = overrides?.math_override;
+      const overrideAuditInput: Partial<MathOverrideAudit> | null =
+        rawOverride && rawOverride.reason?.trim()
+          ? {
+              reason: rawOverride.reason.trim(),
+              note: rawOverride.note?.trim() || null,
+              ...(rawOverride.delta_accepted !== undefined
+                ? { delta_accepted: rawOverride.delta_accepted }
+                : {}),
+              overridden_by: userEmail,
+              overridden_at: nowIso,
+            }
+          : null;
+
+      const mathReconciliation = reconcileMath({
+        line_items: itemsToSave.map((item, idx) => ({
+          name: item.name,
+          quantity: item.quantity,
+          unit_price: item.price,
+          total: item.total,
+          confidence:
+            job.parse_result?.canonical?.line_items?.[idx]?.confidence ?? null,
+        })),
+        taxes,
+        perceptions,
+        discounts: discountsToSave,
+        total: totalAmount,
+        currency,
+        override: overrideAuditInput,
+      });
+
+      const hasMathMismatch = mathReconciliation.status === 'mismatch';
+      const hasMathOverride =
+        mathReconciliation.status === 'overridden' &&
+        Boolean(mathReconciliation.override);
+
       let rawSupermarket = (
         overrides?.supermarket ??
         header.supermarket ??
@@ -560,13 +636,16 @@ export class ReceiptUploadsService {
       const hasValidationErrors =
         Array.isArray(job.parse_result.validation_errors) &&
         job.parse_result.validation_errors.length > 0;
-      let reviewStatus = overrides?.review_status ?? 'needs_review';
+      let reviewStatus: 'verified' | 'needs_review' =
+        overrides?.review_status ?? 'needs_review';
+      if (hasMathMismatch) {
+        reviewStatus = 'needs_review';
+      }
       let vendorProvenance: Record<string, unknown> = {};
 
       if (this.vendorMemory) {
         const mathVerified =
-          itemsToSave.length > 0 &&
-          Math.round(computedSum * 100) === Math.round(totalAmount * 100);
+          itemsToSave.length > 0 && mathReconciliation.status === 'verified';
         const applied = await this.vendorMemory.applyRuleToDocument(
           userEmail,
           {
@@ -586,7 +665,11 @@ export class ReceiptUploadsService {
         if (applied.matched) {
           if (applied.supermarket) rawSupermarket = applied.supermarket;
           if (applied.category) category = applied.category;
-          if (applied.reviewStatus && !hasValidationErrors) {
+          if (
+            applied.reviewStatus &&
+            !hasValidationErrors &&
+            !hasMathMismatch
+          ) {
             reviewStatus = applied.reviewStatus as 'verified' | 'needs_review';
           }
           vendorProvenance = applied.provenancePatch;
@@ -658,7 +741,22 @@ export class ReceiptUploadsService {
         ...(hasValidationErrors
           ? { validation_errors: job.parse_result.validation_errors }
           : {}),
-        saved_at: new Date().toISOString(),
+        ...(hasMathOverride && mathReconciliation.override
+          ? {
+              math_override: mathReconciliation.override,
+              audit_events: [
+                {
+                  type: 'math_override',
+                  user_id: userEmail,
+                  delta_accepted: mathReconciliation.override.delta_accepted,
+                  reason: mathReconciliation.override.reason,
+                  note: mathReconciliation.override.note ?? null,
+                  timestamp: mathReconciliation.override.overridden_at,
+                },
+              ],
+            }
+          : {}),
+        saved_at: nowIso,
         saved_by: userEmail,
       };
       const provenance = {
@@ -670,6 +768,11 @@ export class ReceiptUploadsService {
         ...(job.parse_result.source_content_type
           ? { source_content_type: job.parse_result.source_content_type }
           : {}),
+        ...(job.parse_result.chunk_summary
+          ? { chunk_summary: job.parse_result.chunk_summary }
+          : {}),
+        math_reconciliation: mathReconciliation,
+        ...(validTaxLines.length > 0 ? { tax_lines: validTaxLines } : {}),
         ...(job.parse_result.schema_id
           ? {
               schema_id: job.parse_result.schema_id,

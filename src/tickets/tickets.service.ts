@@ -11,6 +11,17 @@ import { DataSource, Repository } from 'typeorm';
 import { Discount, Ticket, TicketItem } from './entities/ticket.entity';
 import { UpdateTicketDto } from './dto/update-ticket.dto';
 import { SupermarketUtils } from 'src/utilities/supermarket.util';
+import {
+  fromMinorUnits,
+  MathOverrideAuditSchema,
+  MathReconciliationReportSchema,
+  reconcileMath,
+  TaxBreakdownLineSchema,
+  toMinorUnits,
+  type MathOverrideAudit,
+  type MathReconciliationReport,
+  type TaxBreakdownLine,
+} from '../receipt-uploads/math-reconciler';
 import { VendorMemoryService } from '../vendor-memory/vendor-memory.service';
 
 const UUID_FROM_URL = /^receipt-upload:([0-9a-f-]+)$/i;
@@ -473,16 +484,141 @@ export class TicketsService {
           .toUpperCase()
           .slice(0, 8) || 'ARS';
 
-      const nextReviewDecisions = {
-        ...(existing.review_decisions ?? {}),
+      const validTaxLines: TaxBreakdownLine[] | undefined = Array.isArray(
+        dto.tax_lines,
+      )
+        ? dto.tax_lines
+            .map((line) => TaxBreakdownLineSchema.safeParse(line))
+            .filter(
+              (result): result is { success: true; data: TaxBreakdownLine } =>
+                result.success,
+            )
+            .map((result) => result.data)
+        : undefined;
+
+      const nextTaxes =
+        dto.taxes !== undefined
+          ? toMoney(dto.taxes)
+          : validTaxLines !== undefined
+          ? fromMinorUnits(
+              validTaxLines
+                .filter((line) => line.category === 'tax')
+                .reduce(
+                  (sum, line) => sum + (toMinorUnits(line.amount) ?? 0),
+                  0,
+                ),
+            )
+          : toMoney(existing.taxes);
+
+      const nextPerceptions =
+        dto.perceptions !== undefined
+          ? toMoney(dto.perceptions)
+          : validTaxLines !== undefined
+          ? fromMinorUnits(
+              validTaxLines
+                .filter((line) => line.category === 'perception')
+                .reduce(
+                  (sum, line) => sum + (toMinorUnits(line.amount) ?? 0),
+                  0,
+                ),
+            )
+          : toMoney(existing.perceptions);
+
+      const nextTotalAmount =
+        dto.total_amount !== undefined
+          ? toMoney(dto.total_amount)
+          : toMoney(existing.total_amount);
+
+      const nowIso = new Date().toISOString();
+      const existingDecisions = existing.review_decisions ?? {};
+      const existingAuditEvents = Array.isArray(existingDecisions.audit_events)
+        ? existingDecisions.audit_events
+        : [];
+
+      const rawOverride = dto.math_override;
+      const overrideAuditInput: Partial<MathOverrideAudit> | null =
+        rawOverride && rawOverride.reason?.trim()
+          ? {
+              reason: rawOverride.reason.trim(),
+              note: rawOverride.note?.trim() || null,
+              ...(rawOverride.delta_accepted !== undefined
+                ? { delta_accepted: rawOverride.delta_accepted }
+                : {}),
+              overridden_by: user_email,
+              overridden_at: nowIso,
+            }
+          : null;
+
+      let computedReconciliation: MathReconciliationReport | undefined;
+      if (Array.isArray(dto.ticket_items)) {
+        computedReconciliation = reconcileMath({
+          line_items: dto.ticket_items.map((item) => ({
+            name: item.name,
+            quantity: item.quantity,
+            unit_price: item.price,
+            total: item.total,
+          })),
+          taxes: nextTaxes,
+          perceptions: nextPerceptions,
+          discounts: Array.isArray(dto.discounts) ? dto.discounts : [],
+          total: nextTotalAmount,
+          currency,
+          override: overrideAuditInput,
+        });
+      }
+
+      const resolvedOverride = computedReconciliation?.override
+        ? computedReconciliation.override
+        : overrideAuditInput
+        ? MathOverrideAuditSchema.safeParse({
+            ...overrideAuditInput,
+            delta_accepted: overrideAuditInput.delta_accepted ?? 0,
+          }).data
+        : undefined;
+
+      let nextReviewStatus =
+        dto.review_status ?? existing.review_status ?? 'needs_review';
+      if (
+        computedReconciliation &&
+        dto.total_amount !== undefined &&
+        computedReconciliation.status === 'mismatch'
+      ) {
+        nextReviewStatus = 'needs_review';
+      }
+
+      const nextReviewDecisions: Record<string, unknown> = {
+        ...existingDecisions,
         ...(dto.review_decisions ?? {}),
-        reviewed_at: new Date().toISOString(),
+        ...(resolvedOverride
+          ? {
+              math_override: resolvedOverride,
+              audit_events: [
+                ...existingAuditEvents,
+                {
+                  type: 'math_override',
+                  user_id: user_email,
+                  delta_accepted: resolvedOverride.delta_accepted,
+                  reason: resolvedOverride.reason,
+                  note: resolvedOverride.note ?? null,
+                  timestamp: resolvedOverride.overridden_at,
+                },
+              ],
+            }
+          : dto.math_override === null ||
+            computedReconciliation?.status === 'verified'
+          ? { math_override: null }
+          : {}),
+        reviewed_at: nowIso,
         reviewed_by: user_email,
       };
 
-      const nextProvenance = {
+      const nextProvenance: Record<string, unknown> = {
         ...(existing.provenance ?? {}),
         ...(dto.provenance ?? {}),
+        ...(computedReconciliation
+          ? { math_reconciliation: computedReconciliation }
+          : {}),
+        ...(validTaxLines !== undefined ? { tax_lines: validTaxLines } : {}),
       };
 
       await manager.query(
@@ -515,16 +651,10 @@ export class TicketsService {
           (dto.tax_id ?? existing.tax_id ?? '').trim(),
           currency,
           (dto.category ?? existing.category ?? '').trim(),
-          dto.total_amount !== undefined
-            ? toMoney(dto.total_amount)
-            : toMoney(existing.total_amount),
-          dto.taxes !== undefined
-            ? toMoney(dto.taxes)
-            : toMoney(existing.taxes),
-          dto.perceptions !== undefined
-            ? toMoney(dto.perceptions)
-            : toMoney(existing.perceptions),
-          dto.review_status ?? existing.review_status ?? 'needs_review',
+          nextTotalAmount,
+          nextTaxes,
+          nextPerceptions,
+          nextReviewStatus,
           JSON.stringify(nextReviewDecisions),
           JSON.stringify(nextProvenance),
           normalizedKey,
@@ -670,6 +800,31 @@ export class TicketsService {
     delete publicTicket.user_email;
     delete publicTicket.last_idempotency_key;
 
+    const provenanceObj = ticket.provenance ?? {};
+    const reviewDecisionsObj = ticket.review_decisions ?? {};
+    const persistedReport = MathReconciliationReportSchema.safeParse(
+      (provenanceObj as { math_reconciliation?: unknown }).math_reconciliation,
+    );
+    const persistedOverride = MathOverrideAuditSchema.safeParse(
+      (reviewDecisionsObj as { math_override?: unknown }).math_override,
+    );
+    const mathReconciliation = persistedReport.success
+      ? persistedReport.data
+      : reconcileMath({
+          line_items: ticketItemsAsNumbers.map((item) => ({
+            name: item.name,
+            quantity: item.quantity,
+            unit_price: item.price,
+            total: item.total,
+          })),
+          taxes: toMoney(ticket.taxes ?? 0),
+          perceptions: toMoney(ticket.perceptions ?? 0),
+          discounts: discountItemsAsNumbers,
+          total: toMoney(ticket.total_amount ?? 0),
+          currency: ticket.currency || 'ARS',
+          override: persistedOverride.success ? persistedOverride.data : null,
+        });
+
     return {
       ...publicTicket,
       currency: ticket.currency || 'ARS',
@@ -679,8 +834,9 @@ export class TicketsService {
       perceptions: toMoney(ticket.perceptions ?? 0),
       total_amount: toMoney(ticket.total_amount ?? 0),
       review_status: ticket.review_status || 'needs_review',
-      review_decisions: ticket.review_decisions ?? {},
-      provenance: ticket.provenance ?? {},
+      review_decisions: reviewDecisionsObj,
+      provenance: provenanceObj,
+      math_reconciliation: mathReconciliation,
       receipt_upload_id: uploadId,
       revision: ticket.revision ?? 1,
       ...(includeOriginalExtraction

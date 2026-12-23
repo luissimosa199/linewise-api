@@ -391,4 +391,102 @@ describe('TicketsService', () => {
       NotFoundException,
     );
   });
+
+  it('enforces needs_review on math mismatch during update and logs audit events on override', async () => {
+    const user = 'bookkeeper@example.com';
+    const id = 'c755548e-c622-4f09-8446-80af4a4cdf54';
+
+    const existingRow = {
+      id,
+      supermarket: 'COTO',
+      address: 'Av 1',
+      date: '2026-12-10',
+      payment_method: 'Card',
+      tax_id: '30548083156',
+      currency: 'ARS',
+      category: 'Groceries',
+      total_amount: 100,
+      taxes: 0,
+      perceptions: 0,
+      review_status: 'needs_review',
+      review_decisions: {},
+      provenance: {},
+      last_idempotency_key: null,
+      revision: 1,
+    };
+
+    mockManager.query
+      .mockResolvedValueOnce([existingRow])
+      .mockResolvedValue([]);
+    mockRepository.findOne.mockResolvedValue(
+      Object.assign(new Ticket(), {
+        ...existingRow,
+        user_email: user,
+        total_amount: 150,
+        review_status: 'needs_review',
+      }),
+    );
+    mockRepository.find.mockResolvedValue([]);
+
+    // 1. Mismatched total without override -> forced to needs_review
+    await service.update(id, user, {
+      total_amount: 150,
+      review_status: 'verified',
+      ticket_items: [{ name: 'Milk', quantity: 1, price: 100, total: 100 }],
+      discounts: [],
+    });
+
+    const updateCall1 = mockManager.query.mock.calls.find(
+      (call) =>
+        typeof call[0] === 'string' && call[0].includes('UPDATE tickets'),
+    );
+    expect(updateCall1?.[1][12]).toBe('needs_review');
+    expect(
+      JSON.parse(String(updateCall1?.[1][14])).math_reconciliation,
+    ).toMatchObject({
+      status: 'mismatch',
+      delta: 50,
+    });
+
+    // 2. Explicit override with reason -> records audit event + tax_lines and permits verified
+    mockManager.query.mockReset();
+    mockManager.query
+      .mockResolvedValueOnce([existingRow])
+      .mockResolvedValue([]);
+
+    await service.update(id, user, {
+      total_amount: 150,
+      review_status: 'verified',
+      ticket_items: [{ name: 'Milk', quantity: 1, price: 100, total: 100 }],
+      discounts: [],
+      tax_lines: [
+        { label: 'IVA 21%', category: 'tax', rate: 21, amount: 21 },
+        {
+          label: 'Percepción IIBB CABA',
+          category: 'perception',
+          rate: 3,
+          amount: 3,
+        },
+      ],
+      math_override: { reason: 'Rounding', note: 'Cashier rounding' },
+    });
+
+    const updateCall2 = mockManager.query.mock.calls.find(
+      (call) =>
+        typeof call[0] === 'string' && call[0].includes('UPDATE tickets'),
+    );
+    expect(updateCall2?.[1][10]).toBe(21);
+    expect(updateCall2?.[1][11]).toBe(3);
+    expect(updateCall2?.[1][12]).toBe('verified');
+    const savedDecisions = JSON.parse(String(updateCall2?.[1][13]));
+    const savedProvenance = JSON.parse(String(updateCall2?.[1][14]));
+    expect(savedDecisions.math_override).toMatchObject({
+      reason: 'Rounding',
+      delta_accepted: 26,
+      overridden_by: user,
+    });
+    expect(savedDecisions.audit_events).toHaveLength(1);
+    expect(savedProvenance.math_reconciliation.status).toBe('overridden');
+    expect(savedProvenance.tax_lines).toHaveLength(2);
+  });
 });

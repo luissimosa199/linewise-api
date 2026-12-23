@@ -547,7 +547,12 @@ describe('ReceiptUploadsService', () => {
           },
         ],
         items: [
-          { name: 'LECHE', quantity: '1.000', price: '100.00', total: '100.00' },
+          {
+            name: 'LECHE',
+            quantity: '1.000',
+            price: '100.00',
+            total: '100.00',
+          },
         ],
         adjustments: [],
       },
@@ -555,7 +560,10 @@ describe('ReceiptUploadsService', () => {
       ticket_id: null,
     });
 
-    const runSave = async (vendorRuleCategory: string | null, overrideCategory?: string) => {
+    const runSave = async (
+      vendorRuleCategory: string | null,
+      overrideCategory?: string,
+    ) => {
       const queries: Array<{ sql: string; params: unknown[] }> = [];
       const manager = {
         query: jest.fn(async (sql: string, params: unknown[]) => {
@@ -567,7 +575,9 @@ describe('ReceiptUploadsService', () => {
         }),
       };
       const database = {
-        transaction: jest.fn((cb: (m: typeof manager) => Promise<unknown>) => cb(manager)),
+        transaction: jest.fn((cb: (m: typeof manager) => Promise<unknown>) =>
+          cb(manager),
+        ),
       } as unknown as DataSource;
       const vendorMemory = {
         applyRuleToDocument: jest.fn().mockResolvedValue(
@@ -610,5 +620,140 @@ describe('ReceiptUploadsService', () => {
     const fromOverride = await runSave(null, 'Custom Category');
     expect(fromOverride.category).toBe('Custom Category');
     expect(fromOverride.provenance.category_source).toBeUndefined();
+  });
+
+  it('persists math_reconciliation and chunk_summary, blocks auto-approval on mismatch, and records override audit', async () => {
+    const makeMismatchedJob = () => ({
+      id: '22222222-2222-4222-8222-222222222222',
+      status: 'saved',
+      parse_result: {
+        tickets: [
+          {
+            supermarket: 'Disco',
+            address: 'Av. Demo 123',
+            date: '2026-12-10 12:00:00',
+            payment_method: 'Visa',
+            total_amount: '500.00',
+          },
+        ],
+        items: [
+          {
+            name: 'LECHE',
+            quantity: '1.000',
+            price: '100.00',
+            total: '100.00',
+          },
+        ],
+        adjustments: [],
+        chunk_summary: {
+          chunk_count: 2,
+          boundary_duplicates_removed: 1,
+          strategy: 'page_chunks',
+        },
+      },
+      parse_error: null,
+      ticket_id: null,
+    });
+
+    const run = async (overrides?: Record<string, unknown>) => {
+      const queries: Array<{ sql: string; params: unknown[] }> = [];
+      const manager = {
+        query: jest.fn(async (sql: string, params: unknown[]) => {
+          queries.push({ sql, params });
+          if (sql.includes('SELECT id, status, parse_result')) {
+            return [makeMismatchedJob()];
+          }
+          return [];
+        }),
+      };
+      const database = {
+        transaction: jest.fn((cb: (m: typeof manager) => Promise<unknown>) =>
+          cb(manager),
+        ),
+      } as unknown as DataSource;
+      const vendorMemory = {
+        applyRuleToDocument: jest.fn().mockResolvedValue({
+          matched: true,
+          appliedFields: ['review_status'],
+          reviewStatus: 'verified',
+          provenancePatch: { vendor_rule_id: 'rule-auto' },
+        }),
+      };
+      const service = new ReceiptUploadsService(database, vendorMemory as any);
+      await service.saveToTickets(
+        '22222222-2222-4222-8222-222222222222',
+        'bookkeeper@example.com',
+        overrides as any,
+      );
+      const insert = queries.find((q) => q.sql.includes('INSERT INTO tickets'));
+      return {
+        taxes: insert?.params[11],
+        perceptions: insert?.params[12],
+        reviewStatus: insert?.params[13],
+        reviewDecisions: JSON.parse(String(insert?.params[14] ?? '{}')),
+        provenance: JSON.parse(String(insert?.params[15] ?? '{}')),
+        vendorMemory,
+      };
+    };
+
+    // 1. Mismatch forces needs_review and blocks vendor-rule auto-approval
+    const blocked = await run({ review_status: 'verified' });
+    expect(blocked.reviewStatus).toBe('needs_review');
+    expect(blocked.vendorMemory.applyRuleToDocument).toHaveBeenCalledWith(
+      'bookkeeper@example.com',
+      expect.objectContaining({ mathVerified: false }),
+      expect.anything(),
+    );
+    expect(blocked.provenance.math_reconciliation).toMatchObject({
+      status: 'mismatch',
+      computed_total: 100,
+      extracted_total: 500,
+      delta: 400,
+    });
+    expect(blocked.provenance.chunk_summary).toEqual({
+      chunk_count: 2,
+      boundary_duplicates_removed: 1,
+      strategy: 'page_chunks',
+    });
+
+    // 2. Explicit override with reason + tax_lines records immutable audit and allows verified
+    const overridden = await run({
+      review_status: 'verified',
+      math_override: { reason: 'Tip', note: 'Service tip' },
+      tax_lines: [
+        { label: 'IVA 21%', category: 'tax', rate: 21, amount: 21 },
+        {
+          label: 'Percepción IIBB CABA',
+          category: 'perception',
+          rate: 3,
+          amount: 3,
+        },
+        {
+          label: 'Percepción IIBB PBA',
+          category: 'perception',
+          rate: 2,
+          amount: 2,
+        },
+      ],
+    });
+    expect(overridden.reviewStatus).toBe('verified');
+    expect(overridden.taxes).toBe(21);
+    expect(overridden.perceptions).toBe(5);
+    expect(overridden.provenance.math_reconciliation).toMatchObject({
+      status: 'overridden',
+      override: expect.objectContaining({
+        reason: 'Tip',
+        note: 'Service tip',
+        overridden_by: 'bookkeeper@example.com',
+      }),
+    });
+    expect(overridden.provenance.tax_lines).toHaveLength(3);
+    expect(overridden.reviewDecisions.audit_events).toEqual([
+      expect.objectContaining({
+        type: 'math_override',
+        user_id: 'bookkeeper@example.com',
+        reason: 'Tip',
+      }),
+    ]);
   });
 });
