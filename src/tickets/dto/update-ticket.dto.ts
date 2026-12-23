@@ -1,3 +1,5 @@
+import type { TaxBreakdownLine } from '../../receipt-uploads/math-reconciler';
+
 export interface ReviewedTicketItemInput {
   name: string;
   quantity: number;
@@ -8,6 +10,12 @@ export interface ReviewedTicketItemInput {
 export interface ReviewedDiscountInput {
   desc_name: string;
   desc_amount: number;
+}
+
+export interface MathOverrideInput {
+  reason: string;
+  note?: string | null;
+  delta_accepted?: number;
 }
 
 export class UpdateTicketDto {
@@ -21,6 +29,8 @@ export class UpdateTicketDto {
   total_amount?: number;
   taxes?: number;
   perceptions?: number;
+  tax_lines?: TaxBreakdownLine[];
+  math_override?: MathOverrideInput | null;
   review_status?: 'verified' | 'needs_review';
   review_decisions?: Record<string, unknown>;
   provenance?: Record<string, unknown>;
