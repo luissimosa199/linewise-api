@@ -8,14 +8,20 @@ import type {
   InferenceProvider,
 } from './inference-provider';
 import {
+  buildChunkedReceiptPrompt,
   buildMultiPageReceiptPrompt,
   buildReceiptFormat,
   buildReceiptPrompt,
   mergePageReceipts,
   normalizeReceipt,
   receiptOcrPrompt,
+  splitTranscriptIntoChunks,
   type Receipt,
 } from './receipt-normalization';
+import {
+  reconcileReceiptMath,
+  type MathReconciliationReport,
+} from './math-reconciler';
 import {
   receiptToCanonicalDocument,
   validateCanonicalDocument,
@@ -48,6 +54,7 @@ export type ReceiptExtractionResult = {
   receipt: Receipt;
   canonical: CanonicalDocument;
   validationErrors: SchemaValidationError[];
+  mathReconciliation: MathReconciliationReport;
   reviewStatus: 'verified' | 'needs_review';
   transcript: string;
   ocrModel: string;
@@ -96,10 +103,12 @@ function addUsage(
 function finalizeNormalizedReceipt(
   receipt: Receipt,
   customSchema?: ActiveCustomSchema | null,
+  transcript?: string,
 ): {
   receipt: Receipt;
   canonical: CanonicalDocument;
   validationErrors: SchemaValidationError[];
+  mathReconciliation: MathReconciliationReport;
   reviewStatus: 'verified' | 'needs_review';
 } {
   const canonical = receiptToCanonicalDocument(receipt, {
@@ -133,16 +142,32 @@ function finalizeNormalizedReceipt(
     }
   }
 
-  const reviewStatus: 'verified' | 'needs_review' =
-    validationErrors.length > 0 ? 'needs_review' : 'verified';
-
   receipt.canonical = canonical;
+  const mathReconciliation = reconcileReceiptMath(receipt, {
+    transcript: transcript ?? null,
+    currency: canonical.document.currency,
+  });
+  receipt.math_reconciliation = mathReconciliation;
+
+  const reviewStatus: 'verified' | 'needs_review' =
+    validationErrors.length > 0 || mathReconciliation.status === 'mismatch'
+      ? 'needs_review'
+      : 'verified';
+
   if (validationErrors.length > 0) {
     receipt.validation_errors = validationErrors;
+  }
+  if (reviewStatus === 'needs_review') {
     receipt.review_status = 'needs_review';
   }
 
-  return { receipt, canonical, validationErrors, reviewStatus };
+  return {
+    receipt,
+    canonical,
+    validationErrors,
+    mathReconciliation,
+    reviewStatus,
+  };
 }
 
 function finalizeExtraction(
@@ -153,10 +178,11 @@ function finalizeExtraction(
   receipt: Receipt;
   canonical: CanonicalDocument;
   validationErrors: SchemaValidationError[];
+  mathReconciliation: MathReconciliationReport;
   reviewStatus: 'verified' | 'needs_review';
 } {
   const receipt = normalizeReceipt(rawOutput, transcript);
-  return finalizeNormalizedReceipt(receipt, customSchema);
+  return finalizeNormalizedReceipt(receipt, customSchema, transcript);
 }
 
 export async function extractPdfReceipt(
@@ -279,8 +305,13 @@ export async function extractPdfReceipt(
     const merged = mergePageReceipts([normalized], {
       title: pdf.title,
       fullTranscript: combinedTranscript,
+      strategy: 'single_pass',
     });
-    const finalized = finalizeNormalizedReceipt(merged, input.customSchema);
+    const finalized = finalizeNormalizedReceipt(
+      merged,
+      input.customSchema,
+      combinedTranscript,
+    );
     finalized.receipt.page_count = pdf.processedPages;
     finalized.receipt.source_content_type = 'application/pdf';
     return {
@@ -298,6 +329,7 @@ export async function extractPdfReceipt(
   // Page-by-page hybrid extraction + deterministic merge so large multi-page PDFs
   // never exceed model context or output token limits.
   const pageReceipts: Receipt[] = [];
+  const extractedPageNumbers: number[] = [];
   const pageTranscripts: string[] = [];
 
   for (const page of pdf.pages) {
@@ -341,6 +373,7 @@ export async function extractPdfReceipt(
       pageReceipts.push(
         normalizeReceipt(parseStructuredJson(structured.content), ''),
       );
+      extractedPageNumbers.push(page.pageNumber);
       continue;
     }
 
@@ -387,6 +420,7 @@ export async function extractPdfReceipt(
       pageReceipts.push(
         normalizeReceipt(parseStructuredJson(reply.content), ''),
       );
+      extractedPageNumbers.push(page.pageNumber);
       continue;
     }
 
@@ -445,14 +479,21 @@ export async function extractPdfReceipt(
     pageReceipts.push(
       normalizeReceipt(parseStructuredJson(structured.content), ''),
     );
+    extractedPageNumbers.push(page.pageNumber);
   }
 
   const fullTranscript = pageTranscripts.join('\n\n');
   const merged = mergePageReceipts(pageReceipts, {
     title: pdf.title,
     fullTranscript,
+    pageNumbers: extractedPageNumbers,
+    strategy: 'page_chunks',
   });
-  const finalized = finalizeNormalizedReceipt(merged, input.customSchema);
+  const finalized = finalizeNormalizedReceipt(
+    merged,
+    input.customSchema,
+    fullTranscript,
+  );
   finalized.receipt.page_count = pdf.processedPages;
   finalized.receipt.source_content_type = 'application/pdf';
 
@@ -565,6 +606,79 @@ export async function extractReceipt(
   const transcript = ocr.content.trim();
   if (!transcript || ocr.finishReason === 'length') {
     throw new Error('The model returned an incomplete OCR transcription.');
+  }
+
+  const transcriptChunks = splitTranscriptIntoChunks(transcript, {
+    maxCharsPerChunk: 3000,
+    maxLinesPerChunk: 60,
+    overlapLines: 4,
+  });
+
+  if (transcriptChunks.length > 1) {
+    const chunkReceipts: Receipt[] = [];
+    let chunkUsage = ocr.usage;
+    let chunkLatencyMs = ocr.latencyMs;
+    let usedStructuringModel = structuringModel;
+
+    for (let i = 0; i < transcriptChunks.length; i++) {
+      const chunkPrompt = buildChunkedReceiptPrompt(
+        i + 1,
+        transcriptChunks.length,
+        input.customSchema,
+      );
+      const chunkReply = await provider.chatCompletion({
+        model: structuringModel,
+        temperature: 0,
+        maxTokens: 4096,
+        messages: [
+          { role: 'system', content: chunkPrompt },
+          { role: 'user', content: transcriptChunks[i] },
+        ],
+        responseFormat: {
+          type: 'json_schema',
+          json_schema: {
+            name: 'receipt_extraction',
+            strict: !input.customSchema,
+            schema: schemaFormat,
+          },
+        },
+      });
+      chunkUsage = addUsage(chunkUsage, chunkReply.usage);
+      chunkLatencyMs += chunkReply.latencyMs;
+      usedStructuringModel = chunkReply.model;
+      if (!chunkReply.content.trim() || chunkReply.finishReason === 'length') {
+        throw new Error(
+          `The model returned an incomplete structured receipt on chunk ${
+            i + 1
+          }.`,
+        );
+      }
+      chunkReceipts.push(
+        normalizeReceipt(parseStructuredJson(chunkReply.content), ''),
+      );
+    }
+
+    const merged = mergePageReceipts(chunkReceipts, {
+      fullTranscript: transcript,
+      overlapping: true,
+      strategy: 'overlapping_transcript_chunks',
+    });
+    const finalized = finalizeNormalizedReceipt(
+      merged,
+      input.customSchema,
+      transcript,
+    );
+
+    return {
+      ...finalized,
+      transcript,
+      ocrModel: ocr.model,
+      structuringModel: usedStructuringModel,
+      mode,
+      provider: provider.name,
+      usage: chunkUsage,
+      latencyMs: chunkLatencyMs,
+    };
   }
 
   const structured = await provider.chatCompletion({

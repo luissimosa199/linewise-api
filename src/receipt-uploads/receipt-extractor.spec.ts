@@ -18,6 +18,7 @@ import {
   normalizeReceipt,
   normalizeTaxId,
   receiptFormat,
+  splitTranscriptIntoChunks,
 } from './receipt-normalization';
 import {
   canonicalDocumentToReceipt,
@@ -871,5 +872,282 @@ describe('inference provider configuration and receipt extractor', () => {
       { name: '25% LACTEOS', total: '-1000.00' },
     ]);
     expect(result.receipt.tickets[0].total_amount).toBe('5500.00');
+    expect(result.receipt.math_reconciliation).toMatchObject({
+      status: 'verified',
+      computed_total: 5500,
+      extracted_total: 5500,
+      delta: 0,
+    });
+    expect(result.receipt.chunk_summary).toEqual({
+      chunk_count: 3,
+      boundary_duplicates_removed: 0,
+      strategy: 'page_chunks',
+    });
+    expect(result.receipt.items[0].chunk_provenance).toEqual({
+      chunk_indices: [2],
+      page_numbers: [2],
+    });
+  });
+
+  it('extracts and normalizes Argentine CUIL and CUIT/CUIL labels', () => {
+    expect(
+      extractArgentineCuit('EMISOR\nCUIL: 20-34567890-9\nTOTAL 100,00'),
+    ).toBe('20345678909');
+    expect(
+      extractArgentineCuit('CUIT/CUIL Nro: 30-54808315-6\nTOTAL 500,00'),
+    ).toBe('30548083156');
+    expect(normalizeTaxId('CUIL 20-34567890-9')).toBe('20345678909');
+    expect(normalizeTaxId('CUIT/CUIL: 30-54808315-6')).toBe('30548083156');
+  });
+
+  it('deduplicates overlapping chunk boundary items and annotates merged chunk provenance', () => {
+    const chunk1 = normalizeReceipt(
+      {
+        tickets: [
+          {
+            supermarket: 'DISCO',
+            address: 'Av. Santa Fe 1234',
+            date: '2026-12-10 12:00:00',
+            payment_method: null,
+            total_amount: null,
+          },
+        ],
+        items: [
+          {
+            name: 'LECHE ENTERA 1L',
+            quantity: '1',
+            price: '1500.00',
+            total: '1500.00',
+          },
+          {
+            name: 'PAN LACTAL',
+            quantity: '1',
+            price: '2200.00',
+            total: '2200.00',
+          },
+          {
+            name: 'YERBA MATE 1KG',
+            quantity: '1',
+            price: '3800.00',
+            total: '3800.00',
+          },
+        ],
+        adjustments: [],
+      },
+      '',
+    );
+    const chunk2 = normalizeReceipt(
+      {
+        tickets: [
+          {
+            supermarket: null,
+            address: null,
+            date: null,
+            payment_method: 'Visa Débito',
+            total_amount: '9500.00',
+          },
+        ],
+        items: [
+          // Repeated overlapping boundary items from chunk 1 tail
+          {
+            name: 'PAN LACTAL',
+            quantity: '1',
+            price: '2200.00',
+            total: '2200.00',
+          },
+          {
+            name: 'YERBA MATE 1KG',
+            quantity: '1',
+            price: '3800.00',
+            total: '3800.00',
+          },
+          // New item on chunk 2
+          {
+            name: 'CAFE MOLIDO',
+            quantity: '1',
+            price: '2000.00',
+            total: '2000.00',
+          },
+        ],
+        adjustments: [],
+      },
+      '',
+    );
+
+    const merged = mergePageReceipts([chunk1, chunk2], {
+      overlapping: true,
+      pageNumbers: [1, 2],
+      strategy: 'overlapping_transcript_chunks',
+    });
+
+    expect(merged.items.map((item) => item.name)).toEqual([
+      'LECHE ENTERA 1L',
+      'PAN LACTAL',
+      'YERBA MATE 1KG',
+      'CAFE MOLIDO',
+    ]);
+    expect(merged.chunk_summary).toEqual({
+      chunk_count: 2,
+      boundary_duplicates_removed: 2,
+      strategy: 'overlapping_transcript_chunks',
+    });
+    expect(merged.items[0].chunk_provenance).toEqual({
+      chunk_indices: [1],
+      page_numbers: [1],
+    });
+    expect(merged.items[1].chunk_provenance).toEqual({
+      chunk_indices: [1, 2],
+      page_numbers: [1, 2],
+      deduplicated: true,
+    });
+    expect(merged.items[3].chunk_provenance).toEqual({
+      chunk_indices: [2],
+      page_numbers: [2],
+    });
+  });
+
+  it('chunks long OCR transcripts with overlap, deduplicates boundary rows, and flags math mismatches as needs_review', async () => {
+    const longLines = [
+      'COTO CICSA',
+      ...Array.from(
+        { length: 65 },
+        (_, i) =>
+          `PRODUCTO LARGO NUMERO ${String(i + 1).padStart(
+            2,
+            '0',
+          )} 1x100,00 100,00`,
+      ),
+      'TOTAL 7500,00',
+    ];
+    const longTranscript = longLines.join('\n');
+    const chunks = splitTranscriptIntoChunks(longTranscript, {
+      maxCharsPerChunk: 3000,
+      maxLinesPerChunk: 60,
+      overlapLines: 4,
+    });
+    expect(chunks.length).toBeGreaterThan(1);
+
+    let structuringCalls = 0;
+    const mockProvider: InferenceProvider = {
+      name: 'mock-chunked',
+      baseUrl: 'http://127.0.0.1:8765/v1',
+      async chatCompletion(
+        request: ChatCompletionRequest,
+      ): Promise<ChatCompletionResult> {
+        if (!request.responseFormat) {
+          return {
+            content: longTranscript,
+            finishReason: 'stop',
+            model: request.model,
+            usage: {
+              promptTokens: 50,
+              completionTokens: 100,
+              totalTokens: 150,
+            },
+            latencyMs: 100,
+          };
+        }
+        structuringCalls++;
+        if (structuringCalls === 1) {
+          return {
+            content: JSON.stringify({
+              tickets: [
+                {
+                  supermarket: 'COTO',
+                  address: null,
+                  date: '2026-12-10 10:00:00',
+                  payment_method: null,
+                  total_amount: null,
+                },
+              ],
+              items: [
+                {
+                  name: 'ITEM A',
+                  quantity: '1',
+                  price: '1000.00',
+                  total: '1000.00',
+                },
+                {
+                  name: 'OVERLAP ITEM',
+                  quantity: '1',
+                  price: '2000.00',
+                  total: '2000.00',
+                },
+              ],
+              adjustments: [],
+            }),
+            finishReason: 'stop',
+            model: request.model,
+            usage: { promptTokens: 80, completionTokens: 40, totalTokens: 120 },
+            latencyMs: 120,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            tickets: [
+              {
+                supermarket: null,
+                address: null,
+                date: null,
+                payment_method: null,
+                total_amount: '7500.00', // Intentional mismatch vs 4500.00 after dedup
+              },
+            ],
+            items: [
+              {
+                name: 'OVERLAP ITEM',
+                quantity: '1',
+                price: '2000.00',
+                total: '2000.00',
+              },
+              {
+                name: 'ITEM B',
+                quantity: '1',
+                price: '1500.00',
+                total: '1500.00',
+              },
+            ],
+            adjustments: [],
+          }),
+          finishReason: 'stop',
+          model: request.model,
+          usage: { promptTokens: 80, completionTokens: 40, totalTokens: 120 },
+          latencyMs: 120,
+        };
+      },
+    };
+
+    const dummyJpeg = Buffer.from([0xff, 0xd8, 0xff]);
+    const result = await extractReceipt(mockProvider, {
+      mediaType: 'image/jpeg',
+      body: dummyJpeg,
+      skipPrepare: true,
+      ocrModel: 'qwen-vision',
+      structuringModel: 'qwen-text',
+      mode: 'two-pass',
+    });
+
+    expect(structuringCalls).toBe(chunks.length);
+    expect(result.receipt.items.map((item) => item.name)).toEqual([
+      'ITEM A',
+      'OVERLAP ITEM',
+      'ITEM B',
+    ]);
+    expect(result.receipt.chunk_summary).toEqual({
+      chunk_count: chunks.length,
+      boundary_duplicates_removed: 1,
+      strategy: 'overlapping_transcript_chunks',
+    });
+    expect(result.mathReconciliation).toMatchObject({
+      status: 'mismatch',
+      computed_total: 4500,
+      extracted_total: 7500,
+      delta: 3000,
+    });
+    expect(result.mathReconciliation.flags).toEqual(
+      expect.arrayContaining(['GRAND_TOTAL_MISMATCH', 'POSSIBLE_MISSING_ITEM']),
+    );
+    expect(result.reviewStatus).toBe('needs_review');
+    expect(result.receipt.review_status).toBe('needs_review');
   });
 });
