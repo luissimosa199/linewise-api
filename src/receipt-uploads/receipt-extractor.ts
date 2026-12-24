@@ -12,6 +12,7 @@ import {
   buildMultiPageReceiptPrompt,
   buildReceiptFormat,
   buildReceiptPrompt,
+  extractTabularPdfVoucher,
   mergePageReceipts,
   normalizeReceipt,
   receiptOcrPrompt,
@@ -263,6 +264,45 @@ export async function extractPdfReceipt(
 
   // Short multi-page native-text PDFs (<= 2 pages, <= 2500 chars) can be structured in one call.
   const allNative = pdf.pages.every((page) => page.hasNativeText);
+
+  // Deterministic fast-path for native-text tabular vouchers/invoices whose line items,
+  // per-item discounts, fees, and printed total reconcile to the cent.
+  if (allNative && !input.customSchema) {
+    const tabular = extractTabularPdfVoucher(
+      pdf.pages.map((page) => ({
+        pageNumber: page.pageNumber,
+        text: page.text,
+      })),
+      { title: pdf.title },
+    );
+    if (tabular) {
+      const combinedTranscript = pdf.pages
+        .map(
+          (page) =>
+            `--- PAGE ${page.pageNumber} OF ${pdf.processedPages} ---\n${page.text}`,
+        )
+        .join('\n\n');
+      const finalized = finalizeNormalizedReceipt(
+        tabular,
+        null,
+        combinedTranscript,
+      );
+      if (finalized.mathReconciliation.status === 'verified') {
+        finalized.receipt.page_count = pdf.processedPages;
+        finalized.receipt.source_content_type = 'application/pdf';
+        return {
+          ...finalized,
+          transcript: combinedTranscript,
+          ocrModel: 'pdf-text',
+          structuringModel: 'tabular-pdf-parser',
+          mode,
+          provider: provider.name,
+          usage: zeroUsage(),
+          latencyMs: 0,
+        };
+      }
+    }
+  }
   const combinedNativeChars = pdf.pages.reduce(
     (sum, page) => sum + page.text.length,
     0,
