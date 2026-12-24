@@ -11,6 +11,7 @@ import {
 import { extractPdfReceipt, extractReceipt } from './receipt-extractor';
 import {
   extractArgentineCuit,
+  extractTabularPdfVoucher,
   inferFallbackCategory,
   isValidArgentineCuit,
   mergePageReceipts,
@@ -1149,5 +1150,165 @@ describe('inference provider configuration and receipt extractor', () => {
     );
     expect(result.reviewStatus).toBe('needs_review');
     expect(result.receipt.review_status).toBe('needs_review');
+  });
+
+  it('extracts pipe-separated TOTAL lines and overrides generic Other category for known supermarkets', () => {
+    const merged = mergePageReceipts(
+      [
+        {
+          tickets: [
+            {
+              supermarket: 'COTO CICSA',
+              address: null,
+              date: '2026-12-10 09:06:00',
+              payment_method: null,
+              total_amount: null,
+              category: 'Other',
+            },
+          ],
+          items: [
+            {
+              name: 'ACEITE',
+              quantity: '1.000',
+              price: '1000.00',
+              total: '1000.00',
+            },
+          ],
+          adjustments: [],
+        },
+      ],
+      {
+        title: 'COTO CICSA',
+        fullTranscript: 'Subtotal | $1.000,00\nTOTAL | $1.000,00',
+      },
+    );
+
+    expect(merged.tickets[0].total_amount).toBe('1000.00');
+    expect(merged.tickets[0].category).toBe('Groceries');
+  });
+
+  it('deterministically parses and verifies multi-page tabular delivery voucher PDFs without calling the LLM', async () => {
+    const pages = [
+      {
+        pageNumber: 1,
+        text: [
+          'Voucher',
+          '-Documento no valido como factura-',
+          'ENVÍO A DOMICILIO | N° DE PEDIDO: 123456',
+          'Datos del cliente | Total abonado: $17.072,11',
+          'Total facturado: $17.072,11',
+          'Domicilio:',
+          'Av. Siempre Viva 742 | Total ajuste a cobrar*: $0,00',
+          'Fecha de compra: 10/12/2026 09:06:00',
+          '****6854 | VISA ELECTRON',
+        ].join('\n'),
+      },
+      {
+        pageNumber: 2,
+        text: [
+          'Detalle de la compra',
+          'DESCRIPCIÓN | P. UNITARIO | SUBTOTAL | DESCUENTO',
+          'AJI MOLIDO DOS',
+          'ANCLAS SOB 50 | $760,80',
+          '$1.902,00 | 1 | 1 | 1.902,00 | $1.141,20',
+          'GRM | 3 *40% CLASES',
+          '(11420)',
+          'ACEITE GIRASOL',
+          'NATURA BOT 1,5 | $2.987,09',
+          '$7.464,00 | 2 | 2 | 14.928,00 | $11.940,91',
+          'LTR | 2 *NATURA 20%',
+          '(14076)',
+        ].join('\n'),
+      },
+      {
+        pageNumber: 3,
+        text: [
+          'Subtotal | $16.830,00',
+          'Ahorro | $3.747,89',
+          'Costo de servicio | $3.990,00',
+          'TOTAL | $17.072,11',
+        ].join('\n'),
+      },
+    ];
+
+    const parsed = extractTabularPdfVoucher(pages, { title: 'COTO CICSA' });
+    expect(parsed).not.toBeNull();
+    expect(parsed!.tickets[0]).toMatchObject({
+      supermarket: 'COTO CICSA',
+      address: 'Av. Siempre Viva 742',
+      date: '2026-12-10 09:06:00',
+      payment_method: 'VISA ELECTRON ****6854',
+      total_amount: '17072.11',
+      category: 'Groceries',
+    });
+    expect(parsed!.items).toEqual([
+      {
+        name: 'AJI MOLIDO DOS ANCLAS SOB 50 GRM',
+        quantity: '1.000',
+        price: '1902.00',
+        total: '1902.00',
+        chunk_provenance: { chunk_indices: [2], page_numbers: [2] },
+      },
+      {
+        name: 'ACEITE GIRASOL NATURA BOT 1,5 LTR',
+        quantity: '2.000',
+        price: '7464.00',
+        total: '14928.00',
+        chunk_provenance: { chunk_indices: [2], page_numbers: [2] },
+      },
+    ]);
+    expect(parsed!.adjustments).toEqual([
+      {
+        name: '3 *40% CLASES - AJI MOLIDO DOS ANCLAS SOB 50 GRM',
+        total: '-760.80',
+      },
+      {
+        name: '2 *NATURA 20% - ACEITE GIRASOL NATURA BOT 1,5 LTR',
+        total: '-2987.09',
+      },
+      { name: 'Costo de servicio', total: '3990.00' },
+    ]);
+
+    // Rejects deterministic parse if the printed total does not reconcile.
+    const brokenPages = pages.map((page) =>
+      page.pageNumber === 3
+        ? { ...page, text: page.text.replace('$17.072,11', '$99.999,00') }
+        : page,
+    );
+    expect(
+      extractTabularPdfVoucher(brokenPages, { title: 'COTO CICSA' }),
+    ).toBeNull();
+
+    // Fast-path inside extractPdfReceipt skips LLM calls when tabular voucher reconciles.
+    let llmCalls = 0;
+    const mockProvider: InferenceProvider = {
+      name: 'mock-unused',
+      baseUrl: 'http://127.0.0.1:8765/v1',
+      async chatCompletion(): Promise<ChatCompletionResult> {
+        llmCalls++;
+        throw new Error('LLM should not be called for verified tabular PDF');
+      },
+    };
+    const dummyJpeg = Buffer.from([0xff, 0xd8, 0xff]);
+    const result = await extractPdfReceipt(mockProvider, {
+      pdf: {
+        totalPages: 3,
+        processedPages: 3,
+        title: 'COTO CICSA',
+        pages: pages.map((p) => ({
+          ...p,
+          hasNativeText: true,
+          jpeg: dummyJpeg,
+        })),
+      },
+      ocrModel: 'qwen-vision',
+      structuringModel: 'qwen-text',
+    });
+
+    expect(llmCalls).toBe(0);
+    expect(result.structuringModel).toBe('tabular-pdf-parser');
+    expect(result.reviewStatus).toBe('verified');
+    expect(result.mathReconciliation.status).toBe('verified');
+    expect(result.receipt.tickets[0].total_amount).toBe('17072.11');
   });
 });
