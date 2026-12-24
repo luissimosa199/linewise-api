@@ -360,7 +360,9 @@ const itemTail = new RegExp(
 );
 const endsInAmount = new RegExp('\\s' + money + '$');
 const totalLine = new RegExp(
-  '^TOTAL(?:\\s+A\\s+PAGAR)?\\s*:?\\s*\\$?\\s*(' + money + ')$',
+  '^TOTAL(?:\\s+(?:A\\s+PAGAR|FACTURADO|ABONADO))?\\s*(?:[:|]\\s*)*\\$?\\s*(' +
+    money +
+    ')$',
   'i',
 );
 const tenderLine = new RegExp(
@@ -741,10 +743,390 @@ export function normalizeReceipt(value: unknown, text: string): Receipt {
   if (text.trim()) {
     reconcile(receipt, text);
   }
-  if (!ticket.category) {
-    ticket.category = inferFallbackCategory(receipt);
+  if (!ticket.category || ticket.category === 'Other') {
+    ticket.category = inferFallbackCategory(receipt) ?? ticket.category;
   }
   return receipt;
+}
+
+const tabularMoneyCell = new RegExp('^\\$?\\s*(' + money + ')$');
+const tabularQtyCell = /^\d+(?:[.,]\d{1,3})?$/;
+const tabularSkuLine = /^\(\d{4,8}\)(?:\s*\|.*)?$/;
+const tabularPromoText =
+  /^(?:\d+\s+(?:\*|COMU|COCINERO\b)|\*[A-Z0-9]|MARCAS\s+IMPOSI\b|HNOS\b)/i;
+const tabularFeeLine = new RegExp(
+  '^(Costo de servicio|Costo de env[ií]o|Gastos de env[ií]o|Cargo de servicio)\\s*(?:[:|]\\s*)*\\$?\\s*(' +
+    money +
+    ')$',
+  'i',
+);
+const tabularSubtotalLine = new RegExp(
+  '^Subtotal\\s*(?:[:|]\\s*)*\\$?\\s*(' + money + ')$',
+  'i',
+);
+const tabularSavingsLine = new RegExp(
+  '^Ahorro\\s*(?:[:|]\\s*)*\\$?\\s*(' + money + ')$',
+  'i',
+);
+const tabularBoilerplateLine =
+  /^(?:ENV[ÍI]O A DOMICILIO|En este voucher|diferencia entre lo pedido|las pol[ií]ticas de las administradoras|Detalle de la compra|CANTIDAD\s*\||DESCRIPCI[ÓO]N\s*\||PEDIDA\s*\||Pod[ée]s comunicarte|ayuda_cotodigital|\*No acumulable|Total abonado|Total facturado|Total ajuste|Ahorro Resumen|Voucher\b|-Documento no valido)/i;
+
+function findTabularNumericCells(cells: string[]): {
+  descPrefix: string;
+  unitPrice: string;
+  qtyDelivered: string;
+  subtotal: string;
+  netTotal: string;
+  promoHint: string | null;
+} | null {
+  if (cells.length < 5) return null;
+  const lastMatch = cells[cells.length - 1].match(tabularMoneyCell);
+  if (!lastMatch) return null;
+  const netTotal = amount(lastMatch[1]);
+  if (!netTotal) return null;
+
+  for (let i = 0; i <= cells.length - 5; i++) {
+    const priceMatch = cells[i].match(tabularMoneyCell);
+    if (!priceMatch) continue;
+    if (
+      !tabularQtyCell.test(cells[i + 1]) ||
+      !tabularQtyCell.test(cells[i + 2])
+    ) {
+      continue;
+    }
+    const subtotalMatch = cells[i + 3].match(tabularMoneyCell);
+    if (!subtotalMatch) continue;
+
+    const unitPrice = amount(priceMatch[1]);
+    const qtyDelivered = amount(cells[i + 2], 3);
+    const subtotal = amount(subtotalMatch[1]);
+    if (!unitPrice || !qtyDelivered || !subtotal) continue;
+
+    const expectedSubtotal = new Amount(unitPrice).times(qtyDelivered);
+    if (expectedSubtotal.minus(subtotal).abs().gt('0.05')) continue;
+
+    const descPrefix = cells.slice(0, i).join(' ').trim();
+    const middleCells = cells
+      .slice(i + 4, cells.length - 1)
+      .filter((cell) => cell !== '-' && !tabularMoneyCell.test(cell));
+    const promoHint =
+      middleCells.find((cell) => /[A-Za-z*]/.test(cell)) ?? null;
+
+    return {
+      descPrefix,
+      unitPrice,
+      qtyDelivered,
+      subtotal,
+      netTotal,
+      promoHint,
+    };
+  }
+  return null;
+}
+
+function cleanTabularDescFragment(rawLine: string): {
+  desc: string | null;
+  promo: string | null;
+} {
+  const cells = rawLine
+    .split('|')
+    .map((cell) => cell.trim())
+    .filter(Boolean);
+  if (cells.length === 0) return { desc: null, promo: null };
+
+  let promo: string | null = null;
+  if (cells.length > 1) {
+    for (let i = 1; i < cells.length; i++) {
+      if (tabularPromoText.test(cells[i])) {
+        promo = cells[i];
+      }
+    }
+  }
+
+  const left = cells[0];
+  if (
+    !left ||
+    left === '-' ||
+    tabularMoneyCell.test(left) ||
+    tabularPromoText.test(left) ||
+    /^\d+$/.test(left)
+  ) {
+    return {
+      desc: null,
+      promo: promo ?? (tabularPromoText.test(left) ? left : null),
+    };
+  }
+  return { desc: left, promo };
+}
+
+export function extractTabularPdfVoucher(
+  pages: Array<{ pageNumber: number; text: string }>,
+  options?: { title?: string | null },
+): Receipt | null {
+  if (!pages.length) return null;
+
+  const fullText = pages.map((page) => page.text).join('\n');
+  const allLines = fullText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  // Quick bailout: require pipe-separated tabular rows.
+  if (!allLines.some((line) => line.includes('|'))) return null;
+
+  const annotateChunks = pages.length > 1;
+  const items: Item[] = [];
+  const adjustments: Adjustment[] = [];
+  const positiveFees: Adjustment[] = [];
+  let printedSubtotal: string | null = null;
+  let printedSavings: string | null = null;
+  let printedTotal: string | null = null;
+
+  for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
+    const page = pages[pageIdx];
+    const lines = page.text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    let block: string[] = [];
+    let reachedSummary = false;
+
+    const flushBlock = (skuTailPromo?: string | null) => {
+      if (block.length === 0) return;
+      let numericIndex = -1;
+      let numericMatch: ReturnType<typeof findTabularNumericCells> = null;
+      for (let i = 0; i < block.length; i++) {
+        if (!block[i].includes('|')) continue;
+        const cells = block[i]
+          .split('|')
+          .map((cell) => cell.trim())
+          .filter(Boolean);
+        const match = findTabularNumericCells(cells);
+        if (match) {
+          numericIndex = i;
+          numericMatch = match;
+          break;
+        }
+      }
+
+      if (numericMatch) {
+        const nameParts: string[] = [];
+        let promoLabel: string | null = numericMatch.promoHint;
+
+        for (let i = 0; i < block.length; i++) {
+          if (i === numericIndex) {
+            if (numericMatch.descPrefix) {
+              nameParts.push(numericMatch.descPrefix);
+            }
+            continue;
+          }
+          const { desc, promo } = cleanTabularDescFragment(block[i]);
+          if (desc) nameParts.push(desc);
+          if (promo && !promoLabel) promoLabel = promo;
+        }
+        if (skuTailPromo && promoLabel && !promoLabel.includes(skuTailPromo)) {
+          promoLabel = `${promoLabel} ${skuTailPromo}`;
+        }
+
+        const name = nameParts.join(' ').replace(/\s+/g, ' ').trim();
+        const deliveredQty = new Amount(numericMatch.qtyDelivered);
+        if (name && deliveredQty.gt(0)) {
+          items.push({
+            name,
+            quantity: numericMatch.qtyDelivered,
+            price: numericMatch.unitPrice,
+            total: numericMatch.subtotal,
+            ...(annotateChunks
+              ? {
+                  chunk_provenance: {
+                    chunk_indices: [pageIdx + 1],
+                    page_numbers: [page.pageNumber],
+                  },
+                }
+              : {}),
+          });
+
+          const discount = new Amount(numericMatch.subtotal).minus(
+            numericMatch.netTotal,
+          );
+          if (discount.gt('0.005')) {
+            adjustments.push({
+              name: promoLabel
+                ? `${promoLabel} - ${name}`
+                : `Descuento ${name}`,
+              total: '-' + discount.toFixed(2),
+            });
+          }
+        }
+      }
+
+      block = [];
+    };
+
+    for (const line of lines) {
+      const subtotalMatch = line.match(tabularSubtotalLine);
+      if (subtotalMatch) {
+        flushBlock();
+        reachedSummary = true;
+        printedSubtotal = amount(subtotalMatch[1]);
+        continue;
+      }
+      const savingsMatch = line.match(tabularSavingsLine);
+      if (savingsMatch) {
+        flushBlock();
+        reachedSummary = true;
+        printedSavings = amount(savingsMatch[1]);
+        continue;
+      }
+      const feeMatch = line.match(tabularFeeLine);
+      if (feeMatch) {
+        flushBlock();
+        reachedSummary = true;
+        const feeAmount = amount(feeMatch[2]);
+        if (feeAmount && new Amount(feeAmount).gt(0)) {
+          positiveFees.push({ name: feeMatch[1].trim(), total: feeAmount });
+        }
+        continue;
+      }
+      const totalMatch = line.match(totalLine);
+      if (totalMatch) {
+        flushBlock();
+        reachedSummary = true;
+        printedTotal = amount(totalMatch[1]);
+        continue;
+      }
+
+      if (reachedSummary || tabularBoilerplateLine.test(line)) {
+        continue;
+      }
+
+      if (tabularSkuLine.test(line)) {
+        const parts = line.split('|').map((cell) => cell.trim());
+        flushBlock(parts.length > 1 ? parts.slice(1).join(' ') : null);
+        continue;
+      }
+
+      block.push(line);
+    }
+    flushBlock();
+  }
+
+  if (items.length === 0) return null;
+
+  // Fallback for total printed on cover page (e.g. "Datos del cliente | Total abonado: $186.800,83")
+  if (!printedTotal) {
+    const inlineTotal = fullText.match(
+      /Total\s+(?:facturado|abonado)\s*:\s*(?:\|\s*)?\$?\s*([\d.]+,\d{2})/i,
+    );
+    if (inlineTotal) printedTotal = amount(inlineTotal[1]);
+  }
+  if (!printedTotal) return null;
+
+  const allAdjustments = [...adjustments, ...positiveFees];
+  const itemsSum = items.reduce(
+    (sum, item) => sum.plus(item.total ?? 0),
+    new Amount(0),
+  );
+  const discountsSum = adjustments.reduce(
+    (sum, adj) => sum.plus(adj.total ?? 0),
+    new Amount(0),
+  );
+  const totalAdjSum = allAdjustments.reduce(
+    (sum, adj) => sum.plus(adj.total ?? 0),
+    new Amount(0),
+  );
+
+  // Strict cent-accurate reconciliation gate before accepting deterministic parse.
+  if (itemsSum.plus(totalAdjSum).minus(printedTotal).abs().gt('0.02')) {
+    return null;
+  }
+  if (printedSubtotal && itemsSum.minus(printedSubtotal).abs().gt('0.02')) {
+    return null;
+  }
+  if (
+    printedSavings &&
+    discountsSum.abs().minus(printedSavings).abs().gt('0.02')
+  ) {
+    return null;
+  }
+
+  // Extract header fields deterministically.
+  const dateMatch = fullText.match(
+    /Fecha de compra\s*:\s*(\d{1,2}\/\d{1,2}\/\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)/i,
+  );
+  const parsedDate = dateMatch
+    ? timestamp(dateMatch[1])
+    : (() => {
+        const generic = fullText.match(
+          /(\d{2}\/\d{2}\/\d{4})[ \t]+(?:Hora:\s*)?(\d{1,2}:\d{2}(?::\d{2})?)/i,
+        );
+        return generic ? timestamp(`${generic[1]} ${generic[2]}`) : null;
+      })();
+
+  let address: string | null = null;
+  const domIndex = allLines.findIndex((line) =>
+    /^Domicilio\s*:?\s*$/i.test(line),
+  );
+  if (domIndex >= 0) {
+    const addrParts: string[] = [];
+    for (
+      let i = domIndex + 1;
+      i < Math.min(allLines.length, domIndex + 4);
+      i++
+    ) {
+      const candidate = allLines[i];
+      if (/^(?:Datos de|Fecha de|Cliente:|Total\b)/i.test(candidate)) break;
+      const cleaned = candidate.split('|')[0].trim();
+      if (cleaned) addrParts.push(cleaned);
+    }
+    if (addrParts.length) address = addrParts.join(' ');
+  }
+
+  let paymentMethod: string | null = null;
+  const cardPipe = fullText.match(
+    /(\*+\d{4})\s*\|\s*(VISA(?:\s+ELECTRON|\s+D[EÉ]BITO|\s+CR[EÉ]DITO)?|MASTERCARD(?:\s+D[EÉ]BITO|\s+CR[EÉ]DITO)?|CABAL|AMEX)/i,
+  );
+  if (cardPipe) {
+    paymentMethod = `${cardPipe[2].trim().toUpperCase()} ${cardPipe[1]}`;
+  } else {
+    const cardNormal = fullText.match(
+      /(VISA(?:\s+ELECTRON|\s+D[EÉ]BITO|\s+CR[EÉ]DITO)?|MASTERCARD(?:\s+D[EÉ]BITO|\s+CR[EÉ]DITO)?|CABAL|AMEX)\s+(\*+\d{4})/i,
+    );
+    if (cardNormal) {
+      paymentMethod = `${cardNormal[1].trim().toUpperCase()} ${cardNormal[2]}`;
+    }
+  }
+
+  const supermarket =
+    options?.title?.trim() ||
+    (/cotodigital\.com\.ar/i.test(fullText) ? 'COTO CICSA' : null);
+
+  const ticket: Ticket = {
+    supermarket,
+    address,
+    date: parsedDate,
+    payment_method: paymentMethod,
+    total_amount: printedTotal,
+    tax_id: extractArgentineCuit(fullText),
+    category: null,
+  };
+  ticket.category = inferFallbackCategory({ tickets: [ticket], items });
+
+  return {
+    tickets: [ticket],
+    items,
+    adjustments: allAdjustments,
+    ...(pages.length > 1
+      ? {
+          chunk_summary: {
+            chunk_count: pages.length,
+            boundary_duplicates_removed: 0,
+            strategy: 'page_chunks',
+          },
+        }
+      : {}),
+  };
 }
 
 const summaryDiscountLabel =
@@ -1171,11 +1553,12 @@ export function mergePageReceipts(
     }
   }
 
-  if (!mergedTicket.category) {
-    mergedTicket.category = inferFallbackCategory({
-      tickets: [mergedTicket],
-      items,
-    });
+  if (!mergedTicket.category || mergedTicket.category === 'Other') {
+    mergedTicket.category =
+      inferFallbackCategory({
+        tickets: [mergedTicket],
+        items,
+      }) ?? mergedTicket.category;
   }
 
   const adjustments = dedupeSummaryAdjustments(
