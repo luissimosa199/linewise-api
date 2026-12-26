@@ -14,6 +14,7 @@ export const ORDERED_MIGRATIONS = [
   'inbound_email_channel.sql',
   'password_reset_tokens.sql',
   'deduplication_guard.sql',
+  'oauth_and_credential_vault.sql',
 ];
 
 export const ADVISORY_LOCK_KEY = 40928173;
