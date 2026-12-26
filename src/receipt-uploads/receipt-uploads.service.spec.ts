@@ -757,3 +757,306 @@ describe('ReceiptUploadsService', () => {
     ]);
   });
 });
+
+describe('resolveDuplicate replace action (#72)', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('replaces an unfiled duplicate upload atomically and cleans up superseded S3 objects', async () => {
+    const incomingId = '11111111-1111-4111-8111-111111111111';
+    const oldUploadId = '22222222-2222-4222-8222-222222222222';
+    const send = jest.fn().mockResolvedValue({});
+    const client = { send, destroy: jest.fn() } as unknown as ReturnType<
+      typeof storage.createReceiptStorage
+    >;
+    jest.spyOn(storage, 'createReceiptStorage').mockReturnValue(client);
+
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const manager = {
+      query: jest.fn(async (sql: string, params: unknown[]) => {
+        queries.push({ sql, params });
+        if (
+          sql.includes(
+            'FROM receipt_uploads WHERE id = $1 AND user_email = $2 FOR UPDATE',
+          )
+        ) {
+          return [
+            {
+              id: incomingId,
+              status: 'awaiting_parser',
+              content_type: 'image/jpeg',
+              parse_result: null,
+              parse_error: null,
+              ticket_id: null,
+              duplicate_of_upload_id: oldUploadId,
+              duplicate_of_ticket_id: null,
+              duplicate_reason: 'perceptual_hash',
+              duplicate_distance: 2,
+              duplicate_resolution: 'pending',
+            },
+          ];
+        }
+        if (
+          sql.includes('SELECT id, bucket, object_key, parse_result, ticket_id')
+        ) {
+          return [
+            {
+              id: oldUploadId,
+              bucket: 'uploads',
+              object_key: 'receipts/old.pdf',
+              parse_result: { page_count: 2 },
+              ticket_id: null,
+            },
+          ];
+        }
+        if (
+          sql.includes('FROM receipt_uploads WHERE id = $1 AND user_email = $2')
+        ) {
+          return [
+            {
+              id: incomingId,
+              status: 'awaiting_parser',
+              content_type: 'image/jpeg',
+              parse_result: null,
+              parse_error: null,
+              ticket_id: null,
+              duplicate_of_upload_id: oldUploadId,
+              duplicate_of_ticket_id: null,
+              duplicate_reason: 'perceptual_hash',
+              duplicate_distance: 2,
+              duplicate_resolution: 'replaced',
+            },
+          ];
+        }
+        return [];
+      }),
+    };
+    const db = {
+      transaction: jest.fn((cb: (m: typeof manager) => Promise<unknown>) =>
+        cb(manager),
+      ),
+    } as unknown as DataSource;
+
+    const service = new ReceiptUploadsService(db);
+    const res = await service.resolveDuplicate(
+      incomingId,
+      'owner@example.com',
+      'replace',
+    );
+    expect(res.duplicate_resolution).toBe('replaced');
+
+    const discardOld = queries.find(
+      (q) =>
+        q.sql.includes("duplicate_resolution = 'discarded'") &&
+        q.params[0] === oldUploadId,
+    );
+    expect(discardOld).toBeDefined();
+    expect(discardOld?.params[1]).toBe('owner@example.com');
+
+    const markIncoming = queries.find(
+      (q) =>
+        q.sql.includes("duplicate_resolution = 'replaced'") &&
+        q.params[0] === incomingId,
+    );
+    expect(markIncoming?.sql).toContain('parse_available_at = now()');
+
+    expect(send.mock.calls.map((c) => c[0].input.Key)).toEqual([
+      'receipts/old.pdf',
+      'receipts/old.pdf.display.webp',
+      'receipts/old.pdf.processed.jpg',
+      'receipts/old.pdf.page-2.jpg',
+    ]);
+  });
+
+  it('replaces a saved ticket while preserving replaced_history audit metadata and unlinking previous upload', async () => {
+    const incomingId = '11111111-1111-4111-8111-111111111111';
+    const oldUploadId = '22222222-2222-4222-8222-222222222222';
+    const ticketId = '33333333-3333-4333-8333-333333333333';
+
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const manager = {
+      query: jest.fn(async (sql: string, params: unknown[]) => {
+        queries.push({ sql, params });
+        if (
+          sql.includes(
+            'FROM receipt_uploads WHERE id = $1 AND user_email = $2 FOR UPDATE',
+          )
+        ) {
+          return [
+            {
+              id: incomingId,
+              status: 'saved',
+              content_type: 'image/jpeg',
+              parse_result: {
+                tickets: [
+                  {
+                    supermarket: 'Disco',
+                    address: 'Av. New 123',
+                    date: '2026-12-20',
+                    payment_method: 'Visa',
+                    total_amount: '150.00',
+                    currency: 'ARS',
+                    tax_id: '30500010084',
+                    category: 'Groceries',
+                  },
+                ],
+                items: [
+                  { name: 'LECHE', quantity: '1', price: '150', total: '150' },
+                ],
+                adjustments: [],
+              },
+              parse_error: null,
+              ticket_id: null,
+              duplicate_of_upload_id: oldUploadId,
+              duplicate_of_ticket_id: ticketId,
+              duplicate_reason: 'composite_key',
+              duplicate_distance: null,
+              duplicate_resolution: 'pending',
+            },
+          ];
+        }
+        if (
+          sql.includes('SELECT id, bucket, object_key, parse_result, ticket_id')
+        ) {
+          return [
+            {
+              id: oldUploadId,
+              bucket: 'uploads',
+              object_key: 'receipts/old.jpg',
+              parse_result: null,
+              ticket_id: ticketId,
+            },
+          ];
+        }
+        if (sql.includes('FROM tickets') && sql.includes('FOR UPDATE')) {
+          return [
+            {
+              id: ticketId,
+              supermarket: 'DISCO',
+              date: '2026-12-20',
+              total_amount: '150.00',
+              currency: 'ARS',
+              tax_id: '',
+              category: '',
+              receipt_upload_id: oldUploadId,
+              provenance: { source: 'receipt_upload' },
+              review_decisions: {},
+            },
+          ];
+        }
+        if (
+          sql.includes('FROM receipt_uploads WHERE id = $1 AND user_email = $2')
+        ) {
+          return [
+            {
+              id: incomingId,
+              status: 'saved',
+              content_type: 'image/jpeg',
+              parse_result: null,
+              parse_error: null,
+              ticket_id: ticketId,
+              duplicate_of_upload_id: oldUploadId,
+              duplicate_of_ticket_id: ticketId,
+              duplicate_reason: 'composite_key',
+              duplicate_distance: null,
+              duplicate_resolution: 'replaced',
+            },
+          ];
+        }
+        return [];
+      }),
+    };
+    const db = {
+      transaction: jest.fn((cb: (m: typeof manager) => Promise<unknown>) =>
+        cb(manager),
+      ),
+    } as unknown as DataSource;
+
+    const service = new ReceiptUploadsService(db);
+    const res = await service.resolveDuplicate(
+      incomingId,
+      'owner@example.com',
+      'replace',
+    );
+    expect(res.ticket_id).toBe(ticketId);
+    expect(res.duplicate_resolution).toBe('replaced');
+
+    const updateTicket = queries.find((q) => q.sql.includes('UPDATE tickets'));
+    expect(updateTicket).toBeDefined();
+    const prov = JSON.parse(String(updateTicket?.params[14] ?? '{}'));
+    expect(prov.replaced_history).toHaveLength(1);
+    expect(prov.replaced_history[0].previous_upload_id).toBe(oldUploadId);
+
+    const unlinkOld = queries.find(
+      (q) =>
+        q.sql.includes('SET ticket_id = NULL') && q.params[0] === oldUploadId,
+    );
+    expect(unlinkOld).toBeDefined();
+  });
+
+  it('rejects replacing a saved ticket when incoming upload is not parsed, and validates missing targets', async () => {
+    const incomingId = '11111111-1111-4111-8111-111111111111';
+    const ticketId = '33333333-3333-4333-8333-333333333333';
+
+    const unparsedManager = {
+      query: jest.fn().mockResolvedValueOnce([
+        {
+          id: incomingId,
+          status: 'awaiting_parser',
+          parse_result: null,
+          ticket_id: null,
+          duplicate_of_upload_id: null,
+          duplicate_of_ticket_id: ticketId,
+        },
+      ]),
+    };
+    const db1 = {
+      transaction: jest.fn((cb: any) => cb(unparsedManager)),
+    } as unknown as DataSource;
+    await expect(
+      new ReceiptUploadsService(db1).resolveDuplicate(
+        incomingId,
+        'owner@example.com',
+        'replace',
+      ),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    const missingManager = {
+      query: jest.fn().mockResolvedValueOnce([]),
+    };
+    const db2 = {
+      transaction: jest.fn((cb: any) => cb(missingManager)),
+    } as unknown as DataSource;
+    await expect(
+      new ReceiptUploadsService(db2).resolveDuplicate(
+        incomingId,
+        'other@example.com',
+        'replace',
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    const noTargetManager = {
+      query: jest.fn().mockResolvedValueOnce([
+        {
+          id: incomingId,
+          status: 'saved',
+          parse_result: null,
+          ticket_id: null,
+          duplicate_of_upload_id: null,
+          duplicate_of_ticket_id: null,
+        },
+      ]),
+    };
+    const db3 = {
+      transaction: jest.fn((cb: any) => cb(noTargetManager)),
+    } as unknown as DataSource;
+    await expect(
+      new ReceiptUploadsService(db3).resolveDuplicate(
+        incomingId,
+        'owner@example.com',
+        'replace',
+      ),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+});

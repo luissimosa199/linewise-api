@@ -258,15 +258,432 @@ export class ReceiptUploadsService {
     );
   }
 
+  private async deleteStoredObjectsBestEffort(target: {
+    bucket: string;
+    object_key: string;
+    parse_result: Receipt | null;
+  }): Promise<void> {
+    try {
+      const client = createReceiptStorage();
+      try {
+        const pageCount = Math.min(
+          50,
+          Math.max(1, Number(target.parse_result?.page_count ?? 1) || 1),
+        );
+        const keys = [target.object_key, displayPreviewKey(target.object_key)];
+        for (let page = 1; page <= pageCount; page++) {
+          keys.push(pagePreviewKey(target.object_key, page));
+        }
+        await Promise.all(
+          keys.map((key) =>
+            client
+              .send(
+                new DeleteObjectCommand({ Bucket: target.bucket, Key: key }),
+                { abortSignal: AbortSignal.timeout(10000) },
+              )
+              .catch(() => undefined),
+          ),
+        );
+      } finally {
+        client.destroy();
+      }
+    } catch {
+      // Storage cleanup failures must not roll back or fail DB state.
+    }
+  }
+
   async resolveDuplicate(
     id: string,
     userEmail: string,
     action: ResolveDuplicateAction,
   ): Promise<ReceiptStatus> {
-    if (action !== 'keep_both' && action !== 'discard') {
+    if (
+      action !== 'keep_both' &&
+      action !== 'discard' &&
+      action !== 'replace'
+    ) {
       throw new BadRequestException(
-        'Action must be either "keep_both" or "discard".',
+        'Action must be "keep_both", "discard", or "replace".',
       );
+    }
+
+    if (action === 'replace') {
+      let storageCleanupTarget: {
+        bucket: string;
+        object_key: string;
+        parse_result: Receipt | null;
+      } | null = null;
+
+      const updated = await this.database.transaction(async (manager) => {
+        const [job] = await manager.query<ReceiptStatus[]>(
+          `SELECT id, status, content_type, parse_result, parse_error, ticket_id,
+                  duplicate_of_upload_id, duplicate_of_ticket_id, duplicate_reason, duplicate_distance, duplicate_resolution
+           FROM receipt_uploads WHERE id = $1 AND user_email = $2 FOR UPDATE`,
+          [id, userEmail],
+        );
+        if (!job) {
+          throw new NotFoundException('Receipt upload not found.');
+        }
+        if (job.ticket_id) {
+          throw new ConflictException(
+            'Incoming receipt is already saved as a ticket.',
+          );
+        }
+        if (!job.duplicate_of_upload_id && !job.duplicate_of_ticket_id) {
+          throw new ConflictException(
+            'Receipt upload has no duplicate target to replace.',
+          );
+        }
+
+        let targetTicketId = job.duplicate_of_ticket_id ?? null;
+        let matchedUpload: {
+          id: string;
+          bucket: string;
+          object_key: string;
+          parse_result: Receipt | null;
+          ticket_id: string | null;
+        } | null = null;
+
+        if (job.duplicate_of_upload_id && job.duplicate_of_upload_id !== id) {
+          const [row] = await manager.query<
+            Array<{
+              id: string;
+              bucket: string;
+              object_key: string;
+              parse_result: Receipt | null;
+              ticket_id: string | null;
+            }>
+          >(
+            `SELECT id, bucket, object_key, parse_result, ticket_id
+             FROM receipt_uploads
+             WHERE id = $1 AND user_email = $2
+             FOR UPDATE`,
+            [job.duplicate_of_upload_id, userEmail],
+          );
+          if (row) {
+            matchedUpload = row;
+            if (!targetTicketId && row.ticket_id) {
+              targetTicketId = row.ticket_id;
+            }
+          }
+        }
+
+        if (targetTicketId) {
+          if (job.status !== 'saved' || !job.parse_result?.tickets?.[0]) {
+            throw new ConflictException(
+              'Incoming receipt must finish processing before replacing a saved ticket.',
+            );
+          }
+
+          const [existingTicket] = await manager.query<
+            Array<{
+              id: string;
+              supermarket: string;
+              date: string;
+              total_amount: string | number;
+              currency: string;
+              tax_id: string | null;
+              category: string | null;
+              receipt_upload_id: string | null;
+              provenance: Record<string, unknown> | null;
+              review_decisions: Record<string, unknown> | null;
+            }>
+          >(
+            `SELECT id, supermarket, date, total_amount, currency, tax_id, category,
+                    receipt_upload_id, provenance, review_decisions
+             FROM tickets
+             WHERE id = $1 AND user_email = $2
+             FOR UPDATE`,
+            [targetTicketId, userEmail],
+          );
+          if (!existingTicket) {
+            throw new NotFoundException('Duplicate target ticket not found.');
+          }
+
+          const header = job.parse_result.tickets[0];
+          const parsedItems = job.parse_result.items ?? [];
+          const parsedAdjustments = job.parse_result.adjustments ?? [];
+          const itemsToSave = parsedItems.map((item) => {
+            const quantity = toNumber(item.quantity, 1);
+            const total = toNumber(item.total, 0);
+            const price =
+              item.price !== null && item.price !== undefined
+                ? toNumber(item.price, 0)
+                : quantity > 0
+                ? Number((total / quantity).toFixed(2))
+                : total;
+            return {
+              name: (item.name ?? 'Producto').trim(),
+              quantity,
+              price,
+              total,
+            };
+          });
+          const discountsToSave = parsedAdjustments
+            .filter((adj) => toNumber(adj.total, 0) < 0)
+            .map((adj) => ({
+              desc_name: (adj.name ?? 'Descuento').trim(),
+              desc_amount: Math.abs(toNumber(adj.total, 0)),
+            }));
+          const inferredTaxes = Number(
+            parsedAdjustments
+              .filter((adj) => toNumber(adj.total, 0) > 0)
+              .reduce((sum, adj) => sum + toNumber(adj.total, 0), 0)
+              .toFixed(2),
+          );
+          const discountSum = discountsToSave.reduce(
+            (sum, d) => sum + d.desc_amount,
+            0,
+          );
+          const computedSum = fromMinorUnits(
+            itemsToSave.reduce(
+              (sum, item) => sum + (toMinorUnits(item.total) ?? 0),
+              0,
+            ) +
+              (toMinorUnits(inferredTaxes) ?? 0) -
+              (toMinorUnits(discountSum) ?? 0),
+          );
+          const totalAmount = toNumber(header.total_amount, computedSum);
+          const purchaseDate =
+            (header.date ?? '').trim() || new Date().toISOString();
+          const currency =
+            ((header as { currency?: string }).currency ?? 'ARS')
+              .trim()
+              .toUpperCase()
+              .slice(0, 8) || 'ARS';
+          const taxId = ((header as { tax_id?: string }).tax_id ?? '').trim();
+          const category =
+            (header.category ?? '').trim() ||
+            (existingTicket.category ?? '').trim();
+          const rawSupermarket = (header.supermarket ?? '').trim();
+          const matchedSupermarket = rawSupermarket
+            ? SupermarketUtils.getSupermarketFromName(rawSupermarket)
+            : undefined;
+          const supermarket = matchedSupermarket ?? (rawSupermarket || 'OTRO');
+          const logoLink = matchedSupermarket
+            ? SupermarketUtils.getLogo(matchedSupermarket) ?? ''
+            : '';
+
+          const mathReconciliation = reconcileMath({
+            line_items: itemsToSave.map((item, idx) => ({
+              name: item.name,
+              quantity: item.quantity,
+              unit_price: item.price,
+              total: item.total,
+              confidence:
+                job.parse_result?.canonical?.line_items?.[idx]?.confidence ??
+                null,
+            })),
+            taxes: inferredTaxes,
+            perceptions: 0,
+            discounts: discountsToSave,
+            total: totalAmount,
+            currency,
+            override: null,
+          });
+          const hasValidationErrors =
+            Array.isArray(job.parse_result.validation_errors) &&
+            job.parse_result.validation_errors.length > 0;
+          const reviewStatus =
+            mathReconciliation.status === 'verified' && !hasValidationErrors
+              ? 'verified'
+              : 'needs_review';
+
+          const nowIso = new Date().toISOString();
+          const priorProvenance =
+            existingTicket.provenance &&
+            typeof existingTicket.provenance === 'object'
+              ? existingTicket.provenance
+              : {};
+          const priorHistory = Array.isArray(
+            (priorProvenance as { replaced_history?: unknown })
+              .replaced_history,
+          )
+            ? (priorProvenance as { replaced_history: unknown[] })
+                .replaced_history
+            : [];
+          const nextProvenance = {
+            ...priorProvenance,
+            source: 'receipt_upload',
+            upload_id: job.id,
+            duplicate_reason: job.duplicate_reason ?? null,
+            duplicate_resolution: 'replaced',
+            math_reconciliation: mathReconciliation,
+            replaced_history: [
+              ...priorHistory,
+              {
+                replaced_at: nowIso,
+                replaced_by_upload_id: job.id,
+                previous_upload_id: existingTicket.receipt_upload_id,
+                previous_supermarket: existingTicket.supermarket,
+                previous_date: existingTicket.date,
+                previous_total_amount: existingTicket.total_amount,
+                previous_currency: existingTicket.currency,
+                previous_tax_id: existingTicket.tax_id,
+                previous_category: existingTicket.category,
+              },
+            ],
+          };
+          const priorDecisions =
+            existingTicket.review_decisions &&
+            typeof existingTicket.review_decisions === 'object'
+              ? existingTicket.review_decisions
+              : {};
+          const nextDecisions = {
+            ...priorDecisions,
+            replaced_at: nowIso,
+            replaced_by: userEmail,
+          };
+
+          await manager.query(
+            `UPDATE tickets
+             SET logo_link = $2,
+                 total_amount = $3,
+                 address = $4,
+                 date = $5,
+                 payment_method = $6,
+                 og_ticket_url = $7,
+                 supermarket = $8,
+                 currency = $9,
+                 tax_id = $10,
+                 category = $11,
+                 taxes = $12,
+                 perceptions = 0,
+                 review_status = $13,
+                 review_decisions = $14::jsonb,
+                 provenance = $15::jsonb,
+                 receipt_upload_id = $16,
+                 revision = COALESCE(revision, 1) + 1,
+                 updated_at = now()
+             WHERE id = $1 AND user_email = $17`,
+            [
+              existingTicket.id,
+              logoLink,
+              totalAmount,
+              (header.address ?? '').trim(),
+              purchaseDate,
+              (header.payment_method ?? '').trim(),
+              `receipt-upload:${job.id}`,
+              supermarket,
+              currency,
+              taxId,
+              category,
+              inferredTaxes,
+              reviewStatus,
+              JSON.stringify(nextDecisions),
+              JSON.stringify(nextProvenance),
+              job.id,
+              userEmail,
+            ],
+          );
+
+          await manager.query(`DELETE FROM ticket_items WHERE ticket_id = $1`, [
+            existingTicket.id,
+          ]);
+          for (const item of itemsToSave) {
+            await manager.query(
+              `INSERT INTO ticket_items (name, quantity, price, total, ticket_id)
+               VALUES ($1, $2, $3, $4, $5)`,
+              [
+                item.name,
+                item.quantity,
+                item.price,
+                item.total,
+                existingTicket.id,
+              ],
+            );
+          }
+
+          await manager.query(`DELETE FROM discounts WHERE ticket_id = $1`, [
+            existingTicket.id,
+          ]);
+          for (const discount of discountsToSave) {
+            await manager.query(
+              `INSERT INTO discounts (desc_name, desc_amount, ticket_id)
+               VALUES ($1, $2, $3)`,
+              [
+                discount.desc_name || 'Descuento',
+                discount.desc_amount,
+                existingTicket.id,
+              ],
+            );
+          }
+
+          const previousUploadId = existingTicket.receipt_upload_id;
+          if (previousUploadId && previousUploadId !== job.id) {
+            await manager.query(
+              `UPDATE receipt_uploads
+               SET ticket_id = NULL,
+                   duplicate_resolution = 'discarded',
+                   updated_at = now()
+               WHERE id = $1 AND user_email = $2`,
+              [previousUploadId, userEmail],
+            );
+          }
+
+          await manager.query(
+            `UPDATE receipt_uploads
+             SET ticket_id = $2,
+                 duplicate_resolution = 'replaced',
+                 updated_at = now()
+             WHERE id = $1 AND user_email = $3`,
+            [job.id, existingTicket.id, userEmail],
+          );
+
+          const [replacedRow] = await manager.query<ReceiptStatus[]>(
+            `SELECT id, status, content_type, parse_result, parse_error, ticket_id,
+                    duplicate_of_upload_id, duplicate_of_ticket_id, duplicate_reason, duplicate_distance, duplicate_resolution
+             FROM receipt_uploads WHERE id = $1 AND user_email = $2`,
+            [id, userEmail],
+          );
+          return formatReceiptStatus(replacedRow);
+        }
+
+        if (!matchedUpload) {
+          throw new NotFoundException('Duplicate target upload not found.');
+        }
+
+        await manager.query(
+          `UPDATE receipt_uploads
+           SET duplicate_resolution = 'discarded',
+               updated_at = now()
+           WHERE id = $1 AND user_email = $2`,
+          [matchedUpload.id, userEmail],
+        );
+        storageCleanupTarget = matchedUpload;
+
+        if (job.status === 'awaiting_parser') {
+          await manager.query(
+            `UPDATE receipt_uploads
+             SET duplicate_resolution = 'replaced',
+                 parse_available_at = now(),
+                 updated_at = now()
+             WHERE id = $1 AND user_email = $2`,
+            [id, userEmail],
+          );
+        } else {
+          await manager.query(
+            `UPDATE receipt_uploads
+             SET duplicate_resolution = 'replaced',
+                 updated_at = now()
+             WHERE id = $1 AND user_email = $2`,
+            [id, userEmail],
+          );
+        }
+
+        const [replacedRow] = await manager.query<ReceiptStatus[]>(
+          `SELECT id, status, content_type, parse_result, parse_error, ticket_id,
+                  duplicate_of_upload_id, duplicate_of_ticket_id, duplicate_reason, duplicate_distance, duplicate_resolution
+           FROM receipt_uploads WHERE id = $1 AND user_email = $2`,
+          [id, userEmail],
+        );
+        return formatReceiptStatus(replacedRow);
+      });
+
+      if (storageCleanupTarget) {
+        await this.deleteStoredObjectsBestEffort(storageCleanupTarget);
+      }
+      return updated;
     }
 
     const [job] = await this.database.query<ReceiptStatus[]>(

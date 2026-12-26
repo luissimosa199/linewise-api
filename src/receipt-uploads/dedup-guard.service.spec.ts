@@ -423,7 +423,7 @@ describe('DedupGuardService & hashing utilities', () => {
       controller.resolveDuplicate(req, 'bad-id', { action: 'keep_both' }),
     ).rejects.toBeInstanceOf(NotFoundException);
     await expect(
-      controller.resolveDuplicate(req, id, { action: 'replace' as any }),
+      controller.resolveDuplicate(req, id, { action: 'invalid_action' as any }),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
