@@ -17,11 +17,13 @@ import { InboundEmailModule } from './channels/email/inbound-email.module';
 import { ReceiptUploadsModule } from './receipt-uploads/receipt-uploads.module';
 import { SchemasModule } from './schemas/schemas.module';
 import { VendorMemoryModule } from './vendor-memory/vendor-memory.module';
+import { CredentialVaultModule } from './vault/credential-vault.module';
 
 @Module({
   imports: [
     TicketsModule,
     ConfigModule.forRoot({ envFilePath: ['.env.local', '.env'] }),
+    CredentialVaultModule,
     InboundEmailModule,
     ReceiptUploadsModule,
     SchemasModule,

@@ -7,14 +7,25 @@ import { JwtModule } from '@nestjs/jwt';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { JwtStrategy } from './jwt.strategy';
 import { PasswordResetService } from './password-reset.service';
+import { CredentialVaultModule } from '../vault/credential-vault.module';
+import { OAuthController } from './oauth/oauth.controller';
+import { OAuthService } from './oauth/oauth.service';
 
 @Module({
-  providers: [AuthService, LocalStrategy, JwtStrategy, PasswordResetService],
-  exports: [AuthService, PasswordResetService],
+  controllers: [OAuthController],
+  providers: [
+    AuthService,
+    LocalStrategy,
+    JwtStrategy,
+    PasswordResetService,
+    OAuthService,
+  ],
+  exports: [AuthService, PasswordResetService, OAuthService],
   imports: [
     UsersModule,
     PassportModule,
     ConfigModule,
+    CredentialVaultModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       useFactory: async (configService: ConfigService) => ({
