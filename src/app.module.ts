@@ -14,6 +14,7 @@ import { StatsModule } from './stats/stats.module';
 import { HtmlToMarkdownModule } from './html-to-markdown/html-to-markdown.module';
 
 import { InboundEmailModule } from './channels/email/inbound-email.module';
+import { GmailInboxModule } from './channels/gmail/gmail-inbox.module';
 import { ReceiptUploadsModule } from './receipt-uploads/receipt-uploads.module';
 import { SchemasModule } from './schemas/schemas.module';
 import { VendorMemoryModule } from './vendor-memory/vendor-memory.module';
@@ -25,6 +26,7 @@ import { CredentialVaultModule } from './vault/credential-vault.module';
     ConfigModule.forRoot({ envFilePath: ['.env.local', '.env'] }),
     CredentialVaultModule,
     InboundEmailModule,
+    GmailInboxModule,
     ReceiptUploadsModule,
     SchemasModule,
     VendorMemoryModule,
