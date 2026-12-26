@@ -15,9 +15,10 @@ export type DuplicateResolution =
   | 'pending'
   | 'kept_both'
   | 'discarded'
-  | 'merged';
+  | 'merged'
+  | 'replaced';
 
-export type ResolveDuplicateAction = 'keep_both' | 'discard';
+export type ResolveDuplicateAction = 'keep_both' | 'discard' | 'replace';
 
 export type DuplicateMatch = {
   duplicate_of_upload_id: string | null;

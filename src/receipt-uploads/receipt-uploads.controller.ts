@@ -157,9 +157,13 @@ export class ReceiptUploadsController {
       throw new NotFoundException('Receipt upload not found.');
     }
     const action = body?.action;
-    if (action !== 'keep_both' && action !== 'discard') {
+    if (
+      action !== 'keep_both' &&
+      action !== 'discard' &&
+      action !== 'replace'
+    ) {
       throw new BadRequestException(
-        'Action must be either "keep_both" or "discard".',
+        'Action must be "keep_both", "discard", or "replace".',
       );
     }
     return this.receipts.resolveDuplicate(
